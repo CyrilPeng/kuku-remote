@@ -10168,9 +10168,18 @@ impl KrpRemoteClient {
             }
         };
 
+        // The peer may already have placed the file. A lost commit reply must not
+        // be interpreted as a cancelled upload or retried on the next connection.
         match self
             .call_rpc(KrpRpcRequest::UploadPackageCommit { upload_id }, 120)
-            .await?
+            .await
+            .map_err(|error| {
+                if control.is_some() {
+                    format!("upload_commit: {error}")
+                } else {
+                    error
+                }
+            })?
         {
             KrpRpcMessage::InstallStatus {
                 package_name,

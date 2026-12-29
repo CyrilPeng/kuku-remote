@@ -1381,6 +1381,8 @@
     "errVirtualDisplayWin10AdapterInitFailed": "Windows 10 virtual display adapter failed to initialize: KuKu tried the compatible driver automatically, but Windows did not expose a usable virtual output. Check Windows Update, update your GPU driver, or reboot and retry."
   },
   "transferQueue": {
+    "commitUnknown": "Upload completion was not confirmed. Check the remote folder before retrying.",
+    "cleanupFailed": "Temporary file cleanup failed. Check the transfer folder.",
     "confirmRestricted": "{count} other transfers cannot be cancelled and will continue.",
     "confirmPending": "Also stop {count} batches in preparation.",
     "pending": "Preparing {count} batches",

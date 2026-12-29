@@ -9,6 +9,8 @@ All notable bug fixes, enhancements, and release notes are documented in this fi
 - **[新增 · `transfer`]** 文件浏览器下方新增可调整高度的全宽队列，可按当前设备或全部设备管理文件、文件夹和分发批次，支持单项和批量暂停、继续、取消，以及重试、删除记录和在控制端定位发送或接收的文件。
 
 ### 🐛 Bug Fixes
+- **`transfer`** Recheck the connection after a paused reconnect and require manual verification if the final upload reply is lost, preventing duplicate uploads and incorrect cancellation reports.
+- **[修复 · `transfer`]** 重连期间暂停后重新检查设备连接。上传提交回执丢失时提示核对远端文件，避免自动重发或误报已取消。
 - **`transfer`** Keep file names and queue actions visible in narrow windows and older WebViews without CSS container queries.
 - **[修复 · `transfer`]** 为旧版 WebView 增加窄窗口布局兼容，避免任务名称被操作栏挤出可视区。
 - **`transfer`** Stop active transfers at chunk boundaries and clean up partial files on cancellation. Keep paused jobs on the same connection and indicate when a peer lacks upload cancellation support.

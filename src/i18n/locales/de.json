@@ -1382,6 +1382,8 @@
     "errVirtualDisplayWin10AdapterInitFailed": "Initialisierung des virtuellen Windows-10-Displays fehlgeschlagen: Der kompatible Treiber wurde automatisch versucht, aber Windows hat keinen nutzbaren Ausgang bereitgestellt. Prüfen Sie Windows Update, aktualisieren Sie den Grafiktreiber oder starten Sie neu."
   },
   "transferQueue": {
+    "commitUnknown": "Der Upload wurde nicht bestätigt. Prüfe vor einem erneuten Versuch den Remote-Ordner.",
+    "cleanupFailed": "Temporäre Dateien konnten nicht entfernt werden. Prüfe den Übertragungsordner.",
     "confirmRestricted": "Weitere {count} Übertragungen können nicht abgebrochen werden und laufen weiter.",
     "confirmPending": "Auch {count} Stapel in Vorbereitung stoppen.",
     "pending": "{count} Stapel werden vorbereitet",

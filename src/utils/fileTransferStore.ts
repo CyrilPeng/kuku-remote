@@ -146,7 +146,7 @@ export interface FileTransferRunnerHooks {
     action: "pause" | "resume" | "cancel"
   ) => Promise<"paused" | "running" | "cancelled" | "finished" | "not_found" | "unsupported">;
   fileTransferCapabilities?: (hostId: string) => Promise<{ cancelUpload: boolean }>;
-  waitForHostReconnect?: (hostId: string) => Promise<boolean>;
+  waitForHostReconnect?: (hostId: string, signal?: AbortSignal) => Promise<boolean>;
   onBatchFinished?: (info: {
     side: "local" | "remote";
     hostId: string;
@@ -686,13 +686,28 @@ async function runWithTransientReconnectRetry<T>(
         cancelUnsupported: false,
         speedBps: undefined,
       });
-      const stopped = new Promise<boolean>((resolve) => {
-        task.stopReconnect = () => resolve(false);
-      });
-      const reconnected = await Promise.race([hooks.waitForHostReconnect(task.spec.hostId), stopped]);
-      task.stopReconnect = undefined;
-      if (task.job.status !== "reconnecting") await checkpoint(task);
-      if (!reconnected) throw err;
+      // Pause releases the host slot and invalidates this attempt's deadline. On
+      // resume, check the current connection before charging another retry.
+      for (;;) {
+        const wait = new AbortController();
+        const stopped = new Promise<boolean>((resolve) => {
+          task.stopReconnect = () => {
+            wait.abort();
+            resolve(false);
+          };
+        });
+        const online = await Promise.race([
+          hooks.waitForHostReconnect(task.spec.hostId, wait.signal),
+          stopped,
+        ]);
+        task.stopReconnect = undefined;
+        if (wait.signal.aborted || task.job.status !== "reconnecting") {
+          await checkpoint(task);
+          continue;
+        }
+        if (!online) throw err;
+        break;
+      }
       task.stagingMs = 0;
       patchJob(task, {
         transferId: makeTransferId(task.job.direction === "upload" ? "xfer-up" : "xfer-dl"),
@@ -1211,6 +1226,7 @@ function controlTasks(
       if (task.job.status === "queued" && runningHosts.get(task.spec.hostId) !== task) {
         status = "paused";
       } else if (task.job.status === "reconnecting") {
+        task.stopReconnect?.();
         task.pausedAt = performance.now();
         releaseHost(task);
         status = "paused";
