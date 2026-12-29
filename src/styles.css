@@ -2995,9 +2995,35 @@ canvas[data-crisp-webkit="1"] {
 }
 @container file-workspace (max-width: 370px) {
   .kr-tq-count, .kr-tq-bulk button, .kr-tq-status small { font-size: 11px; }
-  .kr-tq-headline { gap: 3px; }
+  .kr-tq-headline { gap: 3px; flex-wrap: nowrap; }
+  .kr-fm-shell[data-mode=collapsed] .kr-tq-headline { flex-wrap: wrap; }
+  .kr-tq-headline > button:last-child { flex-shrink: 0; }
+  .kr-tq-count { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .kr-tq-headline select { min-width: 56px; flex: 0 1 auto; max-width: 34%; }
   .kr-tq .kr-tq-toggle { font-size: 12px; }
+}
+/* Safari 14 and Chromium 87 do not support container queries. */
+@supports not (container-type: inline-size) {
+  .kr-fm-optional-label, .kr-fm-heading-name span, .kr-tq-local, .kr-tq-size,
+  .kr-fm-table-head > button:nth-child(2), .kr-fm-modified { display: none; }
+  .kr-fm-table-head, .kr-fm-row { grid-template-columns: minmax(0,1fr) 76px; }
+  .kr-tq-grid { grid-template-columns: minmax(0,1fr) 160px var(--row-actions); }
+  .kr-tq-compact-size { display: inline; }
+  @media (max-width: 940px) {
+    .kr-fm-workspace .kr-fm-shell { --browser-min: 310px; --queue-default: 335px; --queue-min: 225px; }
+    .kr-fm-tabs { display: flex; background: var(--bg-subbox); padding: 3px; border-radius: 9px; }
+    .kr-fm-tabs button { flex: 1; min-width: 0; min-height: 36px; }
+    .kr-fm-tabs button[aria-pressed=true] { color: var(--accent-text); background: var(--bg-surface); }
+    .kr-fm-browser { grid-template-columns: minmax(0,1fr); grid-template-rows: auto minmax(0,1fr); gap: 7px; }
+    .kr-fm-browser[data-side=local] .kr-fm-pane[data-side=remote],
+    .kr-fm-browser[data-side=remote] .kr-fm-pane[data-side=local] { display: none; }
+    .kr-tq-toolbar { padding: 6px; }
+    .kr-tq-bulk { width: 100%; display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 2px; }
+    .kr-tq-bulk button { padding: 0 2px; overflow-wrap: anywhere; }
+    .kr-tq-bulk button svg, .kr-tq-labels { display: none; }
+    .kr-tq-line .kr-tq-grid { grid-template-columns: minmax(0,1fr) auto; gap: 2px 6px; padding: 5px 9px; }
+    .kr-tq-file { grid-column: 1/-1; }
+  }
 }
 @media (pointer: coarse) {
   .kr-fm-shell { --splitter: 22px; --browser-min: 260px; }
