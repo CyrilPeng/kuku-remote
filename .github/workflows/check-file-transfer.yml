@@ -1,4 +1,4 @@
-name: File transfer PR checks
+name: Compare file transfer and upstream workspace tests
 
 on:
   push:
@@ -17,13 +17,21 @@ env:
 
 jobs:
   verify:
-    name: Verify file transfer PR on Ubuntu
+    name: Workspace tests (${{ matrix.source }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - source: upstream
+            commit: 0e08e3160bb4a1c1aa89e83e77579a4aa24571f2
+          - source: file-transfer
+            commit: 1ac01d6df5b830877de458f07a27e1d9d247c928
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 1ac01d6df5b830877de458f07a27e1d9d247c928
+          ref: ${{ matrix.commit }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -45,25 +53,6 @@ jobs:
             librsvg2-dev libssl-dev pkg-config build-essential nasm libx11-dev \
             libxext-dev libxfixes-dev libxtst-dev libfontconfig1-dev libxkbcommon-dev
       - run: pnpm install --frozen-lockfile
-      - run: pnpm run i18n:check
-      - name: Run transfer and session regression tests
-        run: >-
-          node --experimental-strip-types --test
-          src/utils/hostSessionScope.test.ts
-          src/utils/transferDevicePicker.test.ts
-          src/utils/bookmarkConnectRouting.test.ts
-          src/utils/fileTransferStore.test.ts
-          src/utils/stageTransferQueue.test.ts
-          src/utils/stageReconnectGuard.test.ts
-          src/utils/stageViewportPreferences.test.ts
-          src/utils/deviceRouteOverride.test.ts
-          src/utils/deviceEndpoints.test.ts
-          src/utils/deviceGrouping.test.ts
-          src/utils/smartClipboard.test.ts
-          src/utils/portMappingAutoConnect.test.ts
       - run: node scripts/fetch-official-plugins.mjs --profile offline-full --strict
       - run: pnpm run build
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-        id: clippy
-      - run: cargo test --workspace --locked
-        if: "!cancelled() && steps.clippy.outcome != 'skipped'"
+      - run: cargo test --workspace --locked --no-fail-fast
