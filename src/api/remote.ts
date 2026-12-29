@@ -5245,6 +5245,36 @@ export function isIosClient(): boolean {
   return /iphone|ipad|ipod/i.test(ua) || (/macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
 }
 
+/**
+ * Returns `true` on iOS/iPadOS `< 17` (e.g. iOS 16.4.1) where WebKit's isolated `GPUProcess`
+ * suffers IOSurface exhaustion, backdrop blur bleed, and Jetsam white-screen crashes when heavy
+ * `backdrop-filter: blur(...)` overlays composite over a live 2D/VideoFrame `<canvas>` (#127).
+ */
+export function isLegacyIosClient(
+  uaOverride?: string,
+  maxTouchPointsOverride?: number
+): boolean {
+  const ua =
+    uaOverride ?? (typeof navigator !== "undefined" ? navigator.userAgent || "" : "");
+  const touchPoints =
+    maxTouchPointsOverride ??
+    (typeof navigator !== "undefined" ? navigator.maxTouchPoints ?? 0 : 0);
+  const isIosUa =
+    /iphone|ipad|ipod/i.test(ua) || (/macintosh/i.test(ua) && touchPoints > 1);
+  if (!isIosUa) return false;
+  const osMatch = ua.match(/(?:CPU (?:iPhone )?OS|iPhone OS)\s+(\d+)_/i);
+  if (osMatch) {
+    const major = Number.parseInt(osMatch[1], 10);
+    return Number.isFinite(major) && major > 0 && major < 17;
+  }
+  const verMatch = ua.match(/\bVersion\/(\d+)\./i);
+  if (verMatch) {
+    const major = Number.parseInt(verMatch[1], 10);
+    return Number.isFinite(major) && major > 0 && major < 17;
+  }
+  return false;
+}
+
 export function isIpadClient(): boolean {
   return (
     typeof navigator !== "undefined" &&
