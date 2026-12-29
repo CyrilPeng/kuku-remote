@@ -4,6 +4,9 @@ All notable bug fixes, enhancements, and release notes are documented in this fi
 
 ## [Unreleased]
 
+### Test builds
+- **[构建 · `ci`]** 在测试分支运行文件传输回归测试和多语言检查，生成 Windows x64 完整版社区安装包与 SHA-256 校验值。
+
 ### 🐛 Bug Fixes
 - **`transfer`**: Start file transfers directly from LAN discovery, saved devices, IP addresses or device IDs. Keep the file browser and its queue independent of desktop selection and window closure. Retry empty target lists and resume queued work after reconnection.
 - **[修复 · `transfer`]** 支持从局域网发现、最近连接、IP 地址和设备 ID 直接发起文件传输。文件浏览与桌面分别选择目标，关闭桌面或小窗时保留文件浏览和传输队列，首次获取目标为空时支持重新获取，连接恢复后重试传输。
