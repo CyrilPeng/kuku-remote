@@ -3672,16 +3672,16 @@ export default function App() {
       manualDisconnectIdsRef.current.add(cancelHostId);
       pendingReconnectRef.current.delete(cancelHostId);
       setHasPendingReconnect(pendingReconnectRef.current.size > 0);
-      setRetainedStage((prev) => (prev?.host.host_id === cancelHostId ? null : prev));
-      setStageReconnectStatus(null);
       if (
-        windowView.kind === "main" &&
-        !cur?.livePending &&
-        (selectedHostIdRef.current === cancelHostId ||
-          activeHostIdRef.current === cancelHostId ||
-          retainedStageLatestRef.current?.host.host_id === cancelHostId)
+        selectedHostIdRef.current === cancelHostId ||
+        activeHostIdRef.current === cancelHostId ||
+        retainedStageLatestRef.current?.host.host_id === cancelHostId
       ) {
-        setActiveSection((sec) => nextSectionAfterHostCleared(sec));
+        setRetainedStage((prev) => (prev?.host.host_id === cancelHostId ? null : prev));
+        setStageReconnectStatus(null);
+        if (windowView.kind === "main" && !cur?.livePending) {
+          setActiveSection((sec) => nextSectionAfterHostCleared(sec));
+        }
       }
     }
     if (cur?.livePending) {
@@ -3702,7 +3702,9 @@ export default function App() {
       connectSeqRef.current += 1;
       setPendingStageConnect(null);
       setConnecting(false);
-      setActiveSection((sec) => (sec === "stage" || sec === "terminal" ? "devices" : sec));
+      if (pending?.dest !== "transfer") {
+        setActiveSection((sec) => (sec === "stage" || sec === "terminal" ? "devices" : sec));
+      }
     }
   }, []);
 
@@ -5414,9 +5416,11 @@ export default function App() {
     connectSeqRef.current += 1;
     setPendingStageConnect(null);
     setConnecting(false);
-    setActiveSection((curSec) =>
-      curSec === "stage" || curSec === "terminal" ? "devices" : curSec
-    );
+    if (pending?.dest !== "transfer") {
+      setActiveSection((curSec) =>
+        curSec === "stage" || curSec === "terminal" ? "devices" : curSec
+      );
+    }
   }, [clearStageRevealTimer]);
 
   const handleConnect = useCallback(
@@ -12365,9 +12369,9 @@ export default function App() {
     streamShouldRun,
   ]);
 
-  // Sync per-host lock-on-disconnect flag to the host session (silently ignored on older cores)
+  // Only the desktop view owns this flag. The file browser can share its connection.
   useEffect(() => {
-    if (!activeHostConnected || !activeHostId) {
+    if (!stageContextActive || !activeHostConnected || !activeHostId || !activeTargetId) {
       return;
     }
     const isAndroidTarget =
@@ -12378,8 +12382,10 @@ export default function App() {
     }
     void remoteApi.setRemoteLockOnDisconnect(activeHostId, lockHostOnExit).catch(() => {});
   }, [
+    stageContextActive,
     activeHostConnected,
     activeHostId,
+    activeTargetId,
     activeHost?.host_platform,
     activeTarget?.capabilities?.node_kind,
     lockHostOnExit,
@@ -20761,6 +20767,11 @@ export default function App() {
 
   const disconnectHostCleanly = useCallback(
     async (hostId: string, scope: "host" | "window" | "desktop" = "host"): Promise<void> => {
+      const isCurrentHost = hostId === activeHostIdRef.current || hostId === selectedHostIdRef.current;
+      const closingDesktop =
+        scope !== "host" ||
+        hostSessionScopesRef.current[hostId]?.desktop ||
+        activeStandaloneHostIdsRef.current.has(hostId);
       const hostObj = hosts.find((h) => h.host_id === hostId);
       const primaryTarget = hostObj?.targets[0];
       const tid = primaryTarget?.id ?? "display-0";
@@ -20768,10 +20779,10 @@ export default function App() {
         primaryTarget?.capabilities.node_kind === "android_device" ||
         (hostObj?.host_platform ?? "").toLowerCase().includes("android");
       const hostPrivacy = resolveHostPrivacyPreferences(hostId, stageShortcutPrefsRef.current);
-      if (hostPrivacy.lockHostOnExit && !isAndroidTarget) {
+      if (closingDesktop && hostPrivacy.lockHostOnExit && !isAndroidTarget) {
         void remoteApi.sendRemoteKeyCombo(hostId, tid, "lock_screen").catch(() => {});
       }
-      if (restoreSoundOnExit && hostMuted) {
+      if (closingDesktop && isCurrentHost && restoreSoundOnExit && hostMuted) {
         void remoteApi.sendRemoteKeyCombo(hostId, tid, "host_mute_off").catch(() => {});
         setHostMuted(false);
       }
@@ -20807,7 +20818,7 @@ export default function App() {
       } else {
         remoteApi.resetSessionTraffic(hostId);
         recentDirectP2pAtRef.current.delete(hostId);
-        setSessionTrafficBytes(0);
+        if (isCurrentHost) setSessionTrafficBytes(0);
         setHostSessionScopes((prev) => removeHostSessionScope(prev, hostId));
         manualDisconnectIdsRef.current.add(hostId);
         knownConnectedRef.current.delete(hostId);
@@ -20823,19 +20834,19 @@ export default function App() {
         }
         return next;
       });
-      setMiniPipOpen(false);
-      setCssRotated90(0);
-      setStageReconnectStatus(null);
       setRetainedStage((prev) => (prev?.host.host_id === hostId ? null : prev));
       if (zeroFrameRelayFailoverHostRef.current?.hostId === hostId) {
         zeroFrameRelayFailoverHostRef.current = null;
       }
       consecutiveZeroFrameReconnectsRef.current.delete(hostId);
-      setHostCursorHidden(false);
-      blackoutCursorUncloakedRef.current = false;
-      setBlackoutCursorUncloaked(false);
-      hostCursorHiddenRef.current = false;
-      if (hostId === activeHostIdRef.current || hostId === selectedHostIdRef.current) {
+      if (isCurrentHost) {
+        setMiniPipOpen(false);
+        setCssRotated90(0);
+        setStageReconnectStatus(null);
+        setHostCursorHidden(false);
+        blackoutCursorUncloakedRef.current = false;
+        setBlackoutCursorUncloaked(false);
+        hostCursorHiddenRef.current = false;
         hostRelativeHintRef.current = false;
         smartAutoLockPausedRef.current = false;
         smartPendingGestureLockRef.current = false;
@@ -20860,7 +20871,7 @@ export default function App() {
         await refreshHosts();
       }
     },
-    [hosts, lockHostOnExit, restoreSoundOnExit, hostMuted, blackoutEnabled, refreshHosts]
+    [hosts, restoreSoundOnExit, hostMuted, blackoutEnabled, refreshHosts]
   );
 
   refreshHostsRef.current = refreshHosts;
@@ -21380,11 +21391,6 @@ export default function App() {
         return;
       }
       rebootExpectedUntilRef.current.delete(hostId);
-      manualDisconnectIdsRef.current.add(hostId);
-      pendingReconnectRef.current.delete(hostId);
-      setHasPendingReconnect(pendingReconnectRef.current.size > 0);
-      setRetainedStage((prev) => (prev?.host.host_id === hostId ? null : prev));
-      setStageReconnectStatus(null);
       void disconnectHostCleanly(hostId);
     },
     [disconnectHostCleanly]
