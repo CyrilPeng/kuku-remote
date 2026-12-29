@@ -45,7 +45,7 @@ pub mod ui_port;
 pub mod win_service;
 pub mod win_vdd;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -744,6 +744,8 @@ pub struct RemoteAppState {
     pub silent_upgrade_backoff: Mutex<HashMap<String, SilentUpgradeBackoffState>>,
     pub standalone_windows: Mutex<HashMap<String, StandaloneWindowBinding>>,
     pub active_window_streams: Mutex<HashMap<String, String>>,
+    /// Hosts the main window is browsing or has pending file transfers for.
+    pub file_transfer_hosts: Mutex<HashSet<String>>,
     pub window_display_slots: Mutex<HashMap<(String, String), WindowDisplaySlotBinding>>,
     pub created_virtual_displays: Mutex<HashMap<String, Vec<String>>>,
     pub device_route_overrides:
@@ -1498,14 +1500,19 @@ impl RemoteAppState {
         }
     }
 
-    /// Returns `true` when active MCP sessions or E2EE port tunnels require keeping the underlying
-    /// KRP socket alive even when a GUI window explicitly requests disconnection on close.
+    /// Keep the KRP connection while another tool still needs it after the desktop closes.
     pub fn should_preserve_client_for_background_services(
         &self,
         host_id: &str,
         client: &KrpRemoteClient,
     ) -> bool {
-        if client.has_disruptive_live_workloads() || !client.list_local_port_forwards().is_empty() {
+        if self
+            .file_transfer_hosts
+            .lock()
+            .is_ok_and(|hosts| hosts.contains(host_id))
+            || client.has_disruptive_live_workloads()
+            || !client.list_local_port_forwards().is_empty()
+        {
             return true;
         }
         self.mcp_engine
@@ -2357,6 +2364,7 @@ impl RemoteAppState {
             silent_upgrade_backoff: Mutex::new(HashMap::new()),
             standalone_windows: Mutex::new(HashMap::new()),
             active_window_streams: Mutex::new(HashMap::new()),
+            file_transfer_hosts: Mutex::new(HashSet::new()),
             window_display_slots: Mutex::new(HashMap::new()),
             created_virtual_displays: Mutex::new(HashMap::new()),
             device_route_overrides: RwLock::new(HashMap::new()),

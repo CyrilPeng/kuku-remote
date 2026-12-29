@@ -107,6 +107,7 @@ import {
   hasSmartConnectRelayOrCloud,
   resolveBookmarkConnectAction,
 } from "../utils/bookmarkConnectRouting";
+import { pickDefaultTransferTargetId } from "../utils/batchFilePush";
 
 export interface DesktopSplitHomeProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -192,9 +193,14 @@ export interface DesktopSplitHomeProps {
     label: string,
     addr: string,
     requiresPin: boolean,
-    savedPin?: string | null
+    savedPin?: string | null,
+    dest?: "window" | "transfer"
   ) => void;
-  onConnectAssistInput: (partnerIdOrAddr: string, verifyCode: string) => void;
+  onConnectAssistInput: (
+    partnerIdOrAddr: string,
+    verifyCode: string,
+    dest?: "window" | "transfer"
+  ) => void;
   onControlTarget: (
     hostId: string,
     targetId: string,
@@ -1084,7 +1090,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   });
 
   const connectSavedBookmark = useCallback(
-    (bm: SavedHostBookmark) => {
+    (bm: SavedHostBookmark, dest: "window" | "transfer" = "window") => {
       const displayName = deviceMetaMap[bm.host_id]?.remark?.trim() || bm.host_name;
       const lanPeer = discoveredById.get(bm.host_id);
       const lanPeerAddr = lanPeer && lanPeer.beacon.krp_port > 0 ? lanPeer.addr.trim() : "";
@@ -1096,13 +1102,43 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         smartConnectAvailable,
       });
       if (action.mode === "peer") {
-        onConnectAssistInput(action.peerId, action.pin ?? "");
+        onConnectAssistInput(action.peerId, action.pin ?? "", dest);
         return;
       }
-      props.onConnectAddr(displayName, action.addr, action.requiresPin, action.pin);
+      onConnectAddr(displayName, action.addr, action.requiresPin, action.pin, dest);
     },
-    [deviceMetaMap, discoveredById, onConnectAssistInput, props, smartConnectAvailable]
+    [deviceMetaMap, discoveredById, onConnectAssistInput, onConnectAddr, smartConnectAvailable]
   );
+
+  const openDeviceTransfer = (item: WorkbenchDeviceItem | null) => {
+    if (item?.kind === "bookmark") {
+      connectSavedBookmark(item.bookmark, "transfer");
+    } else if (item?.kind === "connected" && item.online) {
+      onOpenTransferForTarget(item.host.host_id, item.target.id);
+    } else if (item?.kind === "cloud" && item.online && !item.hostDisabled) {
+      onEnterCloudTarget(item.node, item.target?.id ?? "display-0", "transfer");
+    } else {
+      onChangeSection("transfer");
+    }
+  };
+
+  const openNearbyTransfer = (deviceId: string) => {
+    const host = hosts.find((h) => h.connected && h.host_id === deviceId);
+    if (host) {
+      onOpenTransferForTarget(deviceId, pickDefaultTransferTargetId(host, null));
+      return;
+    }
+    const bookmark = bookmarksById.get(deviceId);
+    if (bookmark) {
+      connectSavedBookmark(bookmark, "transfer");
+      return;
+    }
+    const peer = discoveredById.get(deviceId);
+    if (peer) {
+      const label = deviceMetaMap[deviceId]?.remark?.trim() || peer.beacon.host_name;
+      onConnectAddr(label, peer.addr, peer.beacon.requires_pin, null, "transfer");
+    }
+  };
 
   const handlePrimaryEnter = (
     item: SidebarItem,
@@ -1301,10 +1337,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       style={isOffline ? { opacity: 0.72 } : undefined}
       className="kr-pro-dev-cell"
       disabled={connecting}
-      onClick={() => {
-        onChangeSection("devices");
-        connectSavedBookmark(item.bookmark);
-      }}
+      onClick={() => selectWorkbenchItemFromRail(item)}
       onContextMenu={(e) => {
         e.preventDefault();
         setMgrRemarkModal({
@@ -1531,6 +1564,10 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const selectWorkbenchItemFromRail = (item: WorkbenchDeviceItem) => {
     setRailFlyoutOpen(false);
     if (item.kind === "bookmark") {
+      if (activeSection === "transfer") {
+        openDeviceTransfer(item);
+        return;
+      }
       onChangeSection("devices");
       connectSavedBookmark(item.bookmark);
       return;
@@ -2377,6 +2414,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               t={t}
               items={filteredManagerItems}
               discoveredPeers={discovered}
+              connecting={connecting}
               searchQuery={searchQuery} setSearchQuery={setSearchQuery} loading={cloudNodesLoading}
               nowMs={nowTickMs}
               customGroups={customGroups}
@@ -2393,13 +2431,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 }
                 handlePrimaryEnter(item, false);
               }}
-              onOpenTransfer={(item) => {
-                if (item.kind === "connected") {
-                  onOpenTransferForTarget(item.host.host_id, item.target.id);
-                } else if (item.kind === "cloud" && item.online && !item.hostDisabled) {
-                  onEnterCloudTarget(item.node, item.target?.id ?? "display-0", "transfer");
-                }
-              }}
+              onOpenTransfer={openDeviceTransfer}
               onOpenAddModal={onOpenAddModal}
               onOpenGroupModal={() => setGroupModalOpen(true)}
               onOpenBatchOta={() => setBatchOtaOpen(true)}
@@ -2455,7 +2487,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   );
                 }
               }}
-              onOpenTransfer={() => onChangeSection("transfer")}
+              onOpenTransfer={() => openDeviceTransfer(selectedItem)}
               onOpenWall={() => onChangeSection("wall")}
               onOpenPlugins={() => onChangeSection("plugins")}
               onOpenSecondDisplay={() => onOpenWirelessSecondDisplay?.(selectedItem?.deviceId)}
@@ -2469,6 +2501,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             />
           ) : paneMode === "assist" ? (
             <ConnectionPanel model={props} peers={unconnectedDiscovered} form={connectForm}
+              onOpenTransfer={openNearbyTransfer}
               side={connectionSide} changeSide={setConnectionSide} editRemark={setMgrRemarkModal} />
           ) : selectedItem ? (
             /* KuKu Pro Selected Device Detail Page (`NowDevice`: Wallpaper + Hero Card + Toolbar + Quick Launch + Controlling Card) */
@@ -2649,17 +2682,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                         }
                       }}
                       onToggleWallPin={toggleSelectedWallPin}
-                      onOpenTransfer={(item) => {
-                        if (item.kind === "connected") {
-                          onOpenTransferForTarget(item.host.host_id, item.target.id);
-                        } else if (item.online && !item.hostDisabled) {
-                          onEnterCloudTarget(
-                            item.node,
-                            item.target?.id ?? "display-0",
-                            "transfer"
-                          );
-                        }
-                      }}
+                      onOpenTransfer={openDeviceTransfer}
                       onOpenTerminal={(item) => {
                         if (item.kind === "connected") {
                           onOpenTerminalForTarget(item.host.host_id, item.target.id);
@@ -2881,22 +2904,12 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                         variant="ghost"
                         size="xs"
                         type="button"
-                        disabled={!selectedItem.online}
+                        disabled={
+                          connecting || !selectedItem.online ||
+                          (selectedItem.kind === "cloud" && selectedItem.hostDisabled)
+                        }
                         className="kr-pro-tool-btn"
-                        onClick={() => {
-                          if (selectedItem.kind === "connected") {
-                            onOpenTransferForTarget(
-                              selectedItem.host.host_id,
-                              selectedItem.target.id
-                            );
-                          } else if (selectedItem.online && !selectedItem.hostDisabled) {
-                            onEnterCloudTarget(
-                              selectedItem.node,
-                              selectedItem.target?.id ?? "display-0",
-                              "transfer"
-                            );
-                          }
-                        }}
+                        onClick={() => openDeviceTransfer(selectedItem)}
                       >
                         <FolderOpen className="size-4 shrink-0" aria-hidden="true" />
                         <span>{t("proHome.toolFileTransfer")}</span>
@@ -2979,20 +2992,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                                   autoConnectIfOnline: true,
                                 })
                             : undefined,
-                          onOpenTransfer: () => {
-                            if (selectedItem.kind === "connected") {
-                              onOpenTransferForTarget(
-                                selectedItem.host.host_id,
-                                selectedItem.target.id
-                              );
-                            } else if (selectedItem.online && !selectedItem.hostDisabled) {
-                              onEnterCloudTarget(
-                                selectedItem.node,
-                                selectedItem.target?.id ?? "display-0",
-                                "transfer"
-                              );
-                            }
-                          },
+                          onOpenTransfer: () => openDeviceTransfer(selectedItem),
                           onToggleWallPin: toggleSelectedWallPin,
                           onInstallApk: () => void handleInstallApkQuick(),
                         }}
@@ -3452,6 +3452,17 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                                 onClick={() => connectSavedBookmark(bm)}
                               >
                                 {t("desk.connectNow")}
+                              </Button>
+                              <Button
+                                type="button"
+                                size="icon-sm"
+                                variant="outline"
+                                title={t("proHome.toolFileTransfer")}
+                                aria-label={t("proHome.toolFileTransfer") + " · " + item.displayTitle}
+                                disabled={connecting}
+                                onClick={() => openDeviceTransfer(item)}
+                              >
+                                <FolderOpen />
                               </Button>
                               {sshFallbackByDevice?.[bm.host_id]?.enabled &&
                                 onOpenSshFallbackTerminal && (

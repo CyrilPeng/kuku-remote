@@ -2926,7 +2926,10 @@ typedef BOOL (*kuku_vc_bool_imp_t)(id, SEL);
 typedef UIStatusBarStyle (*kuku_vc_status_bar_style_imp_t)(id, SEL);
 typedef UIRectEdge (*kuku_vc_rect_edge_imp_t)(id, SEL);
 typedef void (*kuku_vc_presses_imp_t)(id, SEL, NSSet<UIPress *> *, UIPressesEvent *);
+typedef void (*kuku_vc_void_imp_t)(id, SEL);
+typedef void (*kuku_vc_transition_imp_t)(id, SEL, CGSize, id<UIViewControllerTransitionCoordinator>);
 typedef void (*kuku_wk_eval_js_imp_t)(id, SEL, NSString *, void (^)(id, NSError *));
+static void kuku_ios_sync_safe_area_css_vars_on_main(UIView *webView);
 
 static UIView *kuku_ios_find_wkwebview_in_view_on_main(UIView *root, Class wkCls) {
     if (!root || !wkCls) return nil;
@@ -3402,6 +3405,70 @@ static void kuku_ios_install_vc_swizzle_on_main(UIViewController *rootVC) {
         }
     });
     kuku_ios_swizzle_vc_method(vcClass, selPressCancelled, newPressCancelledImp, &origPressCancelled);
+
+    // Sync `--kuku-safe-{top,right,bottom,left}` whenever physical device rotation or Dynamic
+    // Island safe-area insets change (not only on button-triggered rotation), fixing iOS 16
+    // WKWebView stale `env(safe-area-inset-left)` left-edge occlusion (#127).
+    SEL selSafeArea = @selector(viewSafeAreaInsetsDidChange);
+    __block IMP origSafeArea = NULL;
+    IMP newSafeAreaImp = imp_implementationWithBlock(^void(id selfObj) {
+        if (origSafeArea) {
+            ((kuku_vc_void_imp_t)(void *)origSafeArea)(selfObj, selSafeArea);
+        }
+        if (kuku_ios_is_target_root_vc(selfObj)) {
+            kuku_ios_sync_safe_area_css_vars_on_main(kuku_ios_find_active_wkwebview_on_main());
+        }
+    });
+    kuku_ios_swizzle_vc_method(vcClass, selSafeArea, newSafeAreaImp, &origSafeArea);
+
+    SEL selTransition = @selector(viewWillTransitionToSize:withTransitionCoordinator:);
+    __block IMP origTransition = NULL;
+    IMP newTransitionImp = imp_implementationWithBlock(
+        ^void(id selfObj, CGSize size, id<UIViewControllerTransitionCoordinator> coordinator) {
+            if (origTransition) {
+                ((kuku_vc_transition_imp_t)(void *)origTransition)(
+                    selfObj, selTransition, size, coordinator
+                );
+            }
+            if (kuku_ios_is_target_root_vc(selfObj)) {
+                if (coordinator) {
+                    [coordinator animateAlongsideTransition:nil completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                        kuku_ios_sync_safe_area_css_vars_on_main(kuku_ios_find_active_wkwebview_on_main());
+                        kuku_ios_eval_js_on_main(@"window.dispatchEvent(new Event('resize'));");
+                    }];
+                } else {
+                    dispatch_after(
+                        dispatch_time(DISPATCH_TIME_NOW, 180 * (int64_t)NSEC_PER_MSEC),
+                        dispatch_get_main_queue(),
+                        ^{
+                            kuku_ios_sync_safe_area_css_vars_on_main(kuku_ios_find_active_wkwebview_on_main());
+                            kuku_ios_eval_js_on_main(@"window.dispatchEvent(new Event('resize'));");
+                        }
+                    );
+                }
+            }
+        }
+    );
+    kuku_ios_swizzle_vc_method(vcClass, selTransition, newTransitionImp, &origTransition);
+
+    static dispatch_once_t orientNotifOnce;
+    dispatch_once(&orientNotifOnce, ^{
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIDeviceOrientationDidChangeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+                        dispatch_after(
+                            dispatch_time(DISPATCH_TIME_NOW, 120 * (int64_t)NSEC_PER_MSEC),
+                            dispatch_get_main_queue(),
+                            ^{
+                                kuku_ios_sync_safe_area_css_vars_on_main(
+                                    kuku_ios_find_active_wkwebview_on_main()
+                                );
+                            }
+                        );
+                    }];
+    });
 }
 
 static UIInterfaceOrientationMask kuku_ios_allowed_mask_for_current_mode(UIWindow *win) {

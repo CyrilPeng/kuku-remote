@@ -11,8 +11,8 @@
     "kukuvm/kuku-apk",
     "kukuvm/kuku-gfx"
   ],
-  "manifestHash": "2a008eb86f2f1b79782f54f0e00e59553f94d64bab5e79442b6bff300f006a8c",
-  "count": 13,
+  "manifestHash": "b46625de31f3c441228daf1dc3ea05370c3e4277927cbf163b1af13b61eb7236",
+  "count": 14,
   "contributors": [
     {
       "githubLogin": "WilliamWang1721",
@@ -164,6 +164,17 @@
       "firstContributionAt": null,
       "source": "community_acknowledgement",
       "note": "PR #126 integrated (Linux niri DRM single & multi-monitor absolute pointer mapping)"
+    },
+    {
+      "githubLogin": "CyrilPeng",
+      "githubId": 48341401,
+      "profileUrl": "https://github.com/CyrilPeng",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/48341401?v=4&s=96",
+      "prCount": 0,
+      "repos": [],
+      "firstContributionAt": null,
+      "source": "community_acknowledgement",
+      "note": "PR #129 integrated (headless file transfer decoupled from remote desktop sessions)"
     }
   ]
 }

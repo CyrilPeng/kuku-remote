@@ -1527,7 +1527,7 @@ canvas[data-crisp-webkit="1"] {
     display: flex;
     flex-direction: column;
     align-items: center;
-    justify-content: safe center;
+    justify-content: center;
     gap: 4px;
     padding: 6px 4px;
     border-radius: 16px;
@@ -6771,7 +6771,7 @@ canvas[data-crisp-webkit="1"] {
     display: flex;
     flex-direction: column;
     align-items: center;
-    justify-content: safe center;
+    justify-content: center;
     gap: 4px;
     padding: 6px 4px;
     border-radius: 16px;
@@ -6803,8 +6803,16 @@ canvas[data-crisp-webkit="1"] {
   }
 
   .kr-stage-main .kr-kuku-bottom-bar .kr-kuku-bar-btn svg {
-    width: 19px;
-    height: 19px;
+    width: 19px !important;
+    height: 19px !important;
+    min-width: 19px;
+    min-height: 19px;
+    flex-shrink: 0;
+  }
+
+  .kr-stage-main .kr-kuku-edge-zones {
+    left: calc(var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px))) + 6px);
+    top: 64%;
   }
 
   .kr-stage-main .kr-kuku-top-hud-group {
@@ -9148,6 +9156,7 @@ canvas[data-crisp-webkit="1"] {
  * iOS < 17 while preserving full frosted glass on iOS 17+. */
 :root[data-ios-legacy-backdrop="1"] .kr-kuku-sheet,
 :root[data-ios-legacy-backdrop="1"] .kr-kuku-sheet-backdrop,
+:root[data-ios-legacy-backdrop="1"] .kr-stage-signal-popup,
 :root[data-ios-legacy-backdrop="1"] .kr-stage-main .kr-kuku-bottom-bar,
 :root[data-ios-legacy-backdrop="1"] .kr-stage-main .kr-kuku-edge-zones,
 :root[data-ios-legacy-backdrop="1"] .kr-stage-main .kr-kuku-edge-zones *,
@@ -9159,10 +9168,8 @@ canvas[data-crisp-webkit="1"] {
   -webkit-backdrop-filter: none !important;
 }
 
-:root[data-ios-legacy-backdrop="1"] .kr-kuku-sheet {
-  background: rgba(18, 20, 28, 0.96) !important;
-}
-
+/* Preserve light/dark theme surface on .kr-kuku-sheet (workspace.css sets var(--background));
+ * only darken floating stage HUD pills & bars that sit directly over the live video canvas. */
 :root[data-ios-legacy-backdrop="1"] .kr-stage-main .kr-kuku-bottom-bar,
 :root[data-ios-legacy-backdrop="1"] .kr-stage-main .kr-kuku-edge-zones button,
 :root[data-ios-legacy-backdrop="1"] .kr-stage-main .kr-kuku-top-hud-group > * {

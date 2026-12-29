@@ -480,8 +480,68 @@ fn issue_127_ios16_safe_area_webcontent_recovery_and_quality_rpc_contracts() {
         .expect("read h264Decoder.ts");
     assert!(
         h264_ts.contains("Android|iPhone|iPad|iPod")
-            && h264_ts.contains("MOBILE_MAX_IN_FLIGHT_HW_DECODES"),
-        "Issue #127 regression: h264Decoder.ts must allow 4 in-flight HW decodes on iOS/iPadOS"
+            && h264_ts.contains("MOBILE_MAX_IN_FLIGHT_HW_DECODES")
+            && h264_ts.contains("bypassSpsVuiRewrite")
+            && h264_ts.contains("recentH264ErrorTimestamps"),
+        "Issue #127 regression: h264Decoder.ts must allow 4 in-flight HW decodes on iOS/iPadOS, preserve raw SPS on legacy iOS, and escalate mid-session Decoder failures via 60s window"
+    );
+
+    // 5. Issue #127 / fb_7b04c0e6 real-device v0.1.9.055 follow-up:
+    //    - ios_bridge.m syncs safe-area CSS vars on physical rotation (viewSafeAreaInsetsDidChange
+    //      & viewWillTransitionToSize:withTransitionCoordinator: & UIDeviceOrientationDidChangeNotification)
+    //    - styles.css must NOT hardcode a dark background onto light-theme .kr-kuku-sheet, and must
+    //      disable backdrop-filter on .kr-stage-signal-popup
+    //    - workspace.css must lock landscape right-rail icons against shrinking on click
+    assert!(
+        ios_bridge.contains("@selector(viewSafeAreaInsetsDidChange)")
+            && ios_bridge.contains("@selector(viewWillTransitionToSize:withTransitionCoordinator:)")
+            && ios_bridge.contains("UIDeviceOrientationDidChangeNotification"),
+        "Issue #127 regression: ios_bridge.m must resync --kuku-safe-* on physical rotation and safeAreaInsets changes"
+    );
+    assert!(
+        styles_css.contains(":root[data-ios-legacy-backdrop=\"1\"] .kr-stage-signal-popup")
+            && !styles_css.contains(":root[data-ios-legacy-backdrop=\"1\"] .kr-kuku-sheet {\n  background: rgba(18, 20, 28, 0.96) !important;"),
+        "Issue #127 regression: styles.css must keep .kr-kuku-sheet theme-aware (no forced black background in Light Theme) and strip blur from .kr-stage-signal-popup"
+    );
+    let workspace_css =
+        fs::read_to_string(root.join("kuku-remote/src/workspace.css")).expect("read workspace.css");
+    assert!(
+        workspace_css.contains("width: 19px !important; height: 19px !important;")
+            && workspace_css.contains(".kr-stage-main.kr-landscape-mode .kr-kuku-bottom-bar .kr-kuku-bar-btn:active"),
+        "Issue #127 regression: workspace.css must lock landscape right-rail button icons against click shrinking"
+    );
+}
+
+#[test]
+fn pr_129_headless_file_transfer_and_plugin_transfer_only_contracts() {
+    let root = repo_root();
+    let sandbox_tsx = fs::read_to_string(
+        root.join("kuku-remote/src/plugins/PluginIframeSandbox.tsx"),
+    )
+    .expect("read PluginIframeSandbox.tsx");
+    assert!(
+        sandbox_tsx.contains("transferOnly?: boolean;")
+            && sandbox_tsx.contains("transferOnly: Boolean(params.transferOnly)")
+            && sandbox_tsx.contains("hasAnyFsScope(permSet)"),
+        "PR #129 + plugin transfer regression: PluginIframeSandbox must allow fs-scoped plugins to call devices.connect with transferOnly=true"
+    );
+    let app_tsx =
+        fs::read_to_string(root.join("kuku-remote/src/App.tsx")).expect("read App.tsx");
+    assert!(
+        app_tsx.contains("if (transferOnly)")
+            && app_tsx.contains("activateConnectedHost(view, targetId, \"none\")")
+            && app_tsx.contains("markHostSessionChannel(view.host_id, \"transfer\")"),
+        "PR #129 + plugin transfer regression: App.tsx onConnectDevice(transferOnly) must establish headless transfer-only KRP session without opening desktop stage"
+    );
+    let fm_js = fs::read_to_string(
+        root.join("kuku-plugins/plugins/kuku.folder-mapping/ui/app.js"),
+    )
+    .expect("read kuku.folder-mapping/ui/app.js");
+    assert!(
+        fm_js.contains("ensureTransferHostConnected")
+            && fm_js.contains("devices.listInventory")
+            && fm_js.contains("transferOnly: true"),
+        "PR #129 + plugin transfer regression: kuku.folder-mapping must list connectable inventory devices and auto-connect transferOnly without opening desktop"
     );
 }
 

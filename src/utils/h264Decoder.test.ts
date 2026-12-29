@@ -1578,4 +1578,53 @@ describe("AVC level floor and keyframe backoff", () => {
       }
     }
   });
+
+  it("preserves raw untouched SPS when preserveRawSps=true and escalates mid-session Decoder failure via 60s window (#127)", () => {
+    const rawSps = buildTestSps({
+      profileIdc: 100,
+      levelIdc: 0x2a,
+      vuiPresent: 0,
+    });
+    const pps = new Uint8Array([0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0]);
+    const rawBuilt = buildAvcCDecoderConfig(rawSps, pps, 0, 1920, 1080, true);
+    assert.equal(rawBuilt.codec, "avc1.64002a");
+    const spsLen = (rawBuilt.avcC[6] << 8) | rawBuilt.avcC[7];
+    const embeddedSps = rawBuilt.avcC.subarray(8, 8 + spsLen);
+    assert.deepEqual(Array.from(embeddedSps), Array.from(rawSps));
+
+    const dec = new HardwareH264StreamDecoder(
+      "avc1.64002a",
+      () => {},
+      () => {},
+      () => {},
+      "prefer-hardware"
+    );
+    const internals = dec as unknown as {
+      hasDecodedAnyFrame: boolean;
+      errorCount: number;
+      bypassSpsVuiRewrite: boolean;
+      useAnnexBFallback: boolean;
+      handleH264DecoderError: (w: number, h: number, closeFirst: boolean) => boolean;
+    };
+    internals.hasDecodedAnyFrame = true;
+    internals.bypassSpsVuiRewrite = false;
+    internals.useAnnexBFallback = false;
+
+    // Simulate intermittent mid-session `Decoder failure` where 1 decoded frame resets errorCount=0.
+    internals.errorCount = 0;
+    internals.handleH264DecoderError(1920, 1080, false);
+    assert.equal(internals.bypassSpsVuiRewrite, false);
+
+    internals.errorCount = 0;
+    internals.handleH264DecoderError(1920, 1080, false);
+    assert.equal(internals.bypassSpsVuiRewrite, true);
+    assert.equal(internals.useAnnexBFallback, false);
+
+    internals.errorCount = 0;
+    internals.handleH264DecoderError(1920, 1080, false);
+    internals.errorCount = 0;
+    internals.handleH264DecoderError(1920, 1080, false);
+    assert.equal(internals.useAnnexBFallback, true);
+    dec.dispose();
+  });
 });
