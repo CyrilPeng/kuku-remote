@@ -6775,11 +6775,11 @@ pub async fn desktop_unlock(
     host_key: String,
     password: Option<String>,
     state: State<'_, RemoteAppState>,
-) -> Result<bool, String> {
+) -> Result<Option<bool>, String> {
     let client = get_client(&state, &host_id)?;
     let password = password.map(ZeroizingString);
     if unlock_identity(&client, &host_id).as_ref() != Some(&host_key) {
-        return Ok(false);
+        return Ok(Some(false));
     }
     let expected = if password.is_some() {
         "submitted"
@@ -6805,11 +6805,17 @@ pub async fn desktop_unlock(
             6,
         )
         .await;
-    Ok(matches!(
-        response,
-        Ok(kuku_proto::KrpRpcMessage::ActionOk { action, detail })
-            if action == schema && detail == expected
-    ))
+    // Only an explicit pending probe maps to null. Older frontends also treat it as not ready.
+    Ok(match response {
+        Ok(kuku_proto::KrpRpcMessage::ActionOk { action, detail }) if action == schema => {
+            if expected == "ready" && detail == "waiting" {
+                None
+            } else {
+                Some(detail == expected)
+            }
+        }
+        _ => Some(false),
+    })
 }
 
 #[tauri::command]

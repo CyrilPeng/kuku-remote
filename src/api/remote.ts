@@ -3083,7 +3083,7 @@ export const remoteApi = {
   },
 
   desktopUnlock(hostId: string, targetId: string, hostKey: string, password: string | null) {
-    return invoke<boolean>("desktop_unlock", { hostId, targetId, hostKey, password });
+    return invoke<boolean | null>("desktop_unlock", { hostId, targetId, hostKey, password });
   },
 
   sendRemoteKeyCombo(hostId: string, targetId: string, combo: string): Promise<string> {

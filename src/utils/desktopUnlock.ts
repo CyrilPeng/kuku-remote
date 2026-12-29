@@ -34,6 +34,7 @@ export function buildUpdatedDesktopUnlockPreference(params: {
 }
 
 export const DESKTOP_UNLOCK_PROBE_BUDGET_MS = 6500;
+export const DESKTOP_UNLOCK_WAIT_MS = 18000;
 
 export function resolveEffectiveDesktopUnlockPreference(
   host: string,
@@ -58,22 +59,25 @@ type Submit = (
   target: string,
   key: string,
   password: string | null
-) => Promise<boolean>;
+) => Promise<boolean | null>;
 
 export async function unlockOnFirstFrame(
   host: string,
   target: string,
   preference: DesktopUnlockPreference | undefined,
   current: () => boolean,
-  submit: Submit
+  submit: Submit,
+  deadline = Infinity
 ): Promise<"retry_probe" | void> {
   if (!preference?.enabled || !preference.hostKey || !preference.password || !current()) return;
   const { hostKey, password } = preference;
   const started = performance.now();
   const ready = await submit(host, target, hostKey, null);
-  if (performance.now() - started >= DESKTOP_UNLOCK_PROBE_BUDGET_MS || !current()) return;
-  // A failed submit may have reached the host. Only a probe can be retried.
-  if (!ready) return "retry_probe";
+  const now = performance.now();
+  if (now >= deadline || now - started >= DESKTOP_UNLOCK_PROBE_BUDGET_MS || !current()) return;
+  // False includes legacy "skipped", authorization failures and ambiguous RPC outcomes.
+  if (ready === null) return "retry_probe";
+  if (ready !== true) return;
   await submit(host, target, hostKey, password);
 }
 

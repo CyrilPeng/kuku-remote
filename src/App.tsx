@@ -1,6 +1,7 @@
 import { DecisionDialog } from "./components/DecisionDialog";
 import {
   buildUpdatedDesktopUnlockPreference,
+  DESKTOP_UNLOCK_WAIT_MS,
   isDesktopUnlockHostKind,
   resolveEffectiveDesktopUnlockPreference,
   unlockDesktopVerified,
@@ -12132,16 +12133,20 @@ export default function App() {
       unlockChecked.current.add(activeHostId);
       const preference = resolveEffectiveDesktopUnlockPreference(activeHostId, unlockPreference, unlockPair);
       if (unlockPair?.host === activeHostId && unlockPair.key === preference?.hostKey) {
-        const attempt = () => unlockOnFirstFrame(
-          activeHostId, activeTargetId, preference, current, remoteApi.desktopUnlock
-        );
-        void attempt().then((outcome) => {
-          if (outcome !== "retry_probe" || !current()) return;
+        const deadline = performance.now() + DESKTOP_UNLOCK_WAIT_MS;
+        const attempt = async () => {
+          if (!current() || performance.now() >= deadline) return;
+          const outcome = await unlockOnFirstFrame(
+            activeHostId, activeTargetId, preference, current, remoteApi.desktopUnlock, deadline
+          );
+          const delay = 1800;
+          if (outcome !== "retry_probe" || !current() || performance.now() + delay >= deadline) return;
           unlockRetryTimerRef.current = window.setTimeout(() => {
             unlockRetryTimerRef.current = null;
-            if (current()) void attempt().catch(cancel);
-          }, 1800);
-        }).catch(cancel);
+            void attempt().catch(cancel);
+          }, delay);
+        };
+        void attempt().catch(cancel);
       }
     }
     return () => {

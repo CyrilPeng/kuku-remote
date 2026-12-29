@@ -697,6 +697,21 @@ fn check_and_record_host_diag_export(key: &str, now: Instant) -> bool {
     false
 }
 
+/// The Windows worker pipe also uses these discriminants. Only a probe can be pending.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DesktopUnlockStatus {
+    Rejected = 0,
+    Complete = 1,
+    Waiting = 2,
+}
+
+impl From<bool> for DesktopUnlockStatus {
+    fn from(ok: bool) -> Self {
+        if ok { Self::Complete } else { Self::Rejected }
+    }
+}
+
 /// Pluggable backend implemented by `KuKuVM` (wrapping `VmManager` + `AdbClient`) or by an
 /// Android/Desktop Agent without introducing platform-specific dependencies into `kuku-remote`.
 pub trait RemoteHostBackend: Send + Sync + 'static {
@@ -1544,6 +1559,9 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     /// No credential for the probe. A commit may only target a verified OS password control.
     fn desktop_unlock(&self, _password: Option<&str>) -> bool {
         false
+    }
+    fn desktop_unlock_status(&self, password: Option<&str>) -> DesktopUnlockStatus {
+        self.desktop_unlock(password).into()
     }
     /// Verifies a terminal access credential while the host screen is locked (accepts either the host's
     /// OS user password via `dscl -authonly` / `LogonUserW` WITHOUT unlocking the physical screen, or
@@ -20859,25 +20877,27 @@ async fn handle_rpc_text(
                     None
                 }
             };
-            let mut detail = "skipped";
+            let mut detail = "rejected";
             if let Some(password) = password {
                 let probe = password.is_none();
                 let b = Arc::clone(backend);
                 let started = Instant::now();
                 let job = tokio::task::spawn_blocking(move || {
-                    started.elapsed() < Duration::from_secs(1)
-                        && b.desktop_unlock(password.as_ref().map(|s| s.as_str()))
+                    if started.elapsed() >= Duration::from_secs(1) {
+                        return DesktopUnlockStatus::Rejected;
+                    }
+                    b.desktop_unlock_status(password.as_ref().map(|s| s.as_str()))
                 });
-                let done = matches!(
-                    tokio::time::timeout(Duration::from_secs(5), job).await,
-                    Ok(Ok(true))
-                );
-                if done && probe {
-                    desktop_unlock.ready = Some((target_id, Instant::now()));
-                    detail = "ready";
-                } else if done {
-                    detail = "submitted";
-                }
+                detail = match tokio::time::timeout(Duration::from_secs(5), job).await {
+                    Ok(Ok(DesktopUnlockStatus::Complete)) if probe => {
+                        desktop_unlock.ready = Some((target_id, Instant::now()));
+                        "ready"
+                    }
+                    Ok(Ok(DesktopUnlockStatus::Complete)) => "submitted",
+                    Ok(Ok(DesktopUnlockStatus::Waiting)) if probe => "waiting",
+                    Err(_) => "timeout",
+                    _ => "rejected",
+                };
             }
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Info,
