@@ -442,4 +442,68 @@ fn issue_127_ios16_safe_area_webcontent_recovery_and_quality_rpc_contracts() {
             && app_tsx.contains("clearPendingStreamQualityCoalesce"),
         "Issue #127 regression: handleApplyStreamQuality must coalesce rapid taps with a 150ms trailing timer and clean up pending timers"
     );
+
+    // 4. iOS 16 (< 17) WebKit GPUProcess deep protection (#127 follow-up):
+    //    - ios_bridge.m & main.tsx/remote.ts mark `data-ios-legacy-backdrop="1"` on iOS < 17
+    //    - styles.css disables backdrop-filter on live-stage overlays & sheets for iOS < 17
+    //    - crispCanvas.ts caps 2D backing canvas to 2560x1440 on iOS < 17
+    //    - h264Decoder.ts grants 4 in-flight HW decodes to iOS/iPadOS as well as Android
+    assert!(
+        ios_bridge.contains("operatingSystemVersion.majorVersion < 17")
+            && ios_bridge.contains("r.dataset.iosLegacyBackdrop='1';"),
+        "Issue #127 regression: ios_bridge.m must stamp data-ios-legacy-backdrop=1 on iOS < 17"
+    );
+    let remote_ts =
+        fs::read_to_string(root.join("kuku-remote/src/api/remote.ts")).expect("read remote.ts");
+    let main_tsx =
+        fs::read_to_string(root.join("kuku-remote/src/main.tsx")).expect("read main.tsx");
+    assert!(
+        remote_ts.contains("export function isLegacyIosClient(")
+            && main_tsx.contains("isLegacyIosClient()")
+            && main_tsx.contains("iosLegacyBackdrop = \"1\""),
+        "Issue #127 regression: remote.ts & main.tsx must eagerly set data-ios-legacy-backdrop=1 on iOS < 17"
+    );
+    assert!(
+        styles_css.contains(":root[data-ios-legacy-backdrop=\"1\"] .kr-kuku-sheet")
+            && styles_css.contains(":root[data-ios-legacy-backdrop=\"1\"] .kr-stage-main .kr-kuku-bottom-bar"),
+        "Issue #127 regression: styles.css must disable backdrop-filter over live canvas on iOS < 17"
+    );
+    let crisp_ts = fs::read_to_string(root.join("kuku-remote/src/utils/crispCanvas.ts"))
+        .expect("read crispCanvas.ts");
+    assert!(
+        crisp_ts.contains("private isIosLegacy: boolean;")
+            && crisp_ts.contains("const maxEdge = this.isIosLegacy ? 2560 : 4096;")
+            && crisp_ts.contains("const maxArea = this.isIosLegacy ? 2560 * 1440 : 16_777_216;"),
+        "Issue #127 regression: crispCanvas.ts must cap iOS < 17 2D backing canvas to 2560x1440"
+    );
+    let h264_ts = fs::read_to_string(root.join("kuku-remote/src/utils/h264Decoder.ts"))
+        .expect("read h264Decoder.ts");
+    assert!(
+        h264_ts.contains("Android|iPhone|iPad|iPod")
+            && h264_ts.contains("MOBILE_MAX_IN_FLIGHT_HW_DECODES"),
+        "Issue #127 regression: h264Decoder.ts must allow 4 in-flight HW decodes on iOS/iPadOS"
+    );
+}
+
+#[test]
+fn pr_128_windows_default_lockapp_curtain_and_i18n_windows_path_contracts() {
+    let root = repo_root();
+    let win_rs = fs::read_to_string(root.join("kuku-remote/backend/src/desktop_host_windows.rs"))
+        .expect("read desktop_host_windows.rs");
+    assert!(
+        win_rs.contains("fn probe_external_curtain(")
+            && win_rs.contains("enum Session")
+            && win_rs.contains("fn locked_session() -> Option<Session>")
+            && win_rs.contains("LAST_CURTAIN_TAP")
+            && win_rs.contains("fn decide_external_curtain_probe(")
+            && win_rs.contains("lower.starts_with(\"neues \")"),
+        "PR #128 regression: desktop_host_windows.rs must keep Default-desktop LockApp curtain probe, 18s coalesce, security matrix helper, and German 'neues ' exclusion"
+    );
+
+    let i18n_mjs =
+        fs::read_to_string(root.join("kuku-remote/scripts/i18n.mjs")).expect("read i18n.mjs");
+    assert!(
+        i18n_mjs.contains("path.relative(SRC_DIR, file).replace(/\\\\/g, \"/\")"),
+        "PR #128 regression: i18n.mjs must normalize Windows backslashes before checking startsWith(\"i18n/\")"
+    );
 }

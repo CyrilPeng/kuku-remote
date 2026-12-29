@@ -1257,6 +1257,13 @@ export interface FileTransferJob {
   targetId?: string;
   batchId?: string;
   batchLabel?: string;
+  folderId?: string;
+  folderName?: string;
+  folderPath?: string;
+  folderFiles?: string[];
+  folderDone?: number;
+  isDirectory?: boolean;
+  localPath?: string;
   conflictPolicy?: FileTransferConflictPolicy;
   skippedReason?: FileTransferSkippedReason;
   direction: "upload" | "download";
@@ -1268,7 +1275,18 @@ export interface FileTransferJob {
   phase?: "preparing" | "transferring" | "reconnecting";
   fromPath: string;
   toPath: string;
-  status: "queued" | "running" | "reconnecting" | "done" | "error" | "cancelled";
+  status:
+    | "queued"
+    | "running"
+    | "reconnecting"
+    | "pausing"
+    | "paused"
+    | "cancelling"
+    | "done"
+    | "error"
+    | "cancelled";
+  pauseUnsupported?: boolean;
+  cancelUnsupported?: boolean;
   detail?: string;
   dedupHit?: boolean;
   speedBps?: number;

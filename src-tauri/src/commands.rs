@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kuku_core::{BUILTIN_PROFILES, InputDomainEvent, KeymapProfile, TouchSlotCommand, builtin_profile};
+use kuku_remote::file_transfer::{DownloadDestination, TransferControl};
 use kuku_proto::{
     DEFAULT_DISCOVERY_UDP_PORT, EntitlementPolicy, KrpRpcRequest, MeshNodeSummary, NavActionCode,
     RemoteAppEntry, RemoteAppLaunchUri, RemoteFileEntry, RemoteFilesListing, RemoteNodeKind,
@@ -26,6 +27,7 @@ use kuku_remote::{probe_direct_p2p_local, smart_connect_local_peer};
 use kuku_remote::{PersistedCloudSession, save_cloud_session};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::file_transfer::{TransferRegistration, TransferRegistry};
 use crate::{
     AccountSessionView, AgentHostStatusView, BuildFlavorInfo, BuiltinKeymapSummary,
     ConnectedHostView, LocalPackagePreview, RemoteAppState, RemoteInstallOutcome,
@@ -8281,6 +8283,7 @@ async fn plan_remote_tree_pull(
     dest_root: &Path,
     max_total_bytes: u64,
     check_existing_disk: bool,
+    control: Option<&TransferControl>,
 ) -> Result<(Vec<String>, Vec<PlannedRemotePullNode>, u64, usize), String> {
     let mut used_top_names = HashSet::new();
     let mut top_level_local_paths = Vec::with_capacity(unique_paths.len());
@@ -8289,6 +8292,9 @@ async fn plan_remote_tree_pull(
     let mut planned_files: usize = 0;
 
     for (idx, rp) in unique_paths.iter().enumerate() {
+        if let Some(control) = control {
+            control.checkpoint().await?;
+        }
         let stat_opt = client.stat_file(tid, rp).await.unwrap_or(None);
         let (is_dir, size_hint, name_hint) = match stat_opt {
             Some(entry) => (entry.is_dir, entry.size_bytes, entry.name),
@@ -8332,6 +8338,9 @@ async fn plan_remote_tree_pull(
             let mut dir_stack: Vec<(String, PathBuf, usize)> = vec![(rp.clone(), top_dest, 0)];
             let mut visited_remote = HashSet::new();
             while let Some((rem_dir, loc_dir, depth)) = dir_stack.pop() {
+                if let Some(control) = control {
+                    control.checkpoint().await?;
+                }
                 if !visited_remote.insert(rem_dir.clone()) {
                     continue;
                 }
@@ -8443,6 +8452,42 @@ impl<'a> RemoteDragProgressGuard<'a> {
         self.enabled = false;
     }
 
+    // A queue download owns its progress. Only native drag operations update the desktop overlay.
+    fn emit_folder_progress(&self, transfer_id: &str, active: bool, files: Option<&[String]>) {
+        let _ = self.window.emit(
+            "remote-file-transfer-progress",
+            RemoteFileTransferProgressEvent {
+                transfer_id,
+                host_id: self.host_id,
+                direction: "download",
+                phase: self.phase,
+                transferred_bytes: self.transferred_bytes,
+                total_bytes: self.planned_bytes.max(self.transferred_bytes),
+                active,
+                folder_files: files,
+                folder_done: Some(self.done_files),
+            },
+        );
+    }
+
+    fn emit_folder_plan(&self, root: &Path, ops: &[PlannedRemotePullNode]) {
+        let Some(id) = self.transfer_id.as_deref() else {
+            return;
+        };
+        let files: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                PlannedRemotePullNode::DownloadFile {
+                    local_dest,
+                    display_name,
+                    ..
+                } => Some(normalized_relative_path(root, local_dest, display_name)),
+                PlannedRemotePullNode::CreateDir { .. } => None,
+            })
+            .collect();
+        self.emit_folder_progress(id, true, Some(&files));
+    }
+
     fn ensure_min_total(&mut self, min_total: u64) {
         if min_total > self.planned_bytes {
             self.planned_bytes = min_total;
@@ -8461,6 +8506,10 @@ impl<'a> RemoteDragProgressGuard<'a> {
             return;
         }
         self.last_emit = Some(now);
+        if let Some(id) = self.transfer_id.as_deref() {
+            self.emit_folder_progress(id, true, None);
+            return;
+        }
         let effective_total = self.planned_bytes.max(self.transferred_bytes);
         let _ = self.window.emit(
             "remote-drag-download-progress",
@@ -8475,18 +8524,6 @@ impl<'a> RemoteDragProgressGuard<'a> {
                 "active_file_name": self.active_file_name,
             }),
         );
-        if let Some(tid) = self.transfer_id.as_deref() {
-            emit_file_transfer_progress(
-                self.window,
-                tid,
-                self.host_id,
-                "download",
-                self.phase,
-                self.transferred_bytes,
-                effective_total,
-                true,
-            );
-        }
     }
 
     fn finish(&mut self) {
@@ -8495,6 +8532,10 @@ impl<'a> RemoteDragProgressGuard<'a> {
         }
         self.finished = true;
         if !self.enabled {
+            return;
+        }
+        if let Some(id) = self.transfer_id.as_deref() {
+            self.emit_folder_progress(id, false, None);
             return;
         }
         let final_total = self.transferred_bytes.max(self.planned_bytes);
@@ -8511,18 +8552,6 @@ impl<'a> RemoteDragProgressGuard<'a> {
                 "active_file_name": "",
             }),
         );
-        if let Some(tid) = self.transfer_id.as_deref() {
-            emit_file_transfer_progress(
-                self.window,
-                tid,
-                self.host_id,
-                "download",
-                "transferring",
-                self.transferred_bytes,
-                final_total,
-                false,
-            );
-        }
     }
 }
 
@@ -8554,6 +8583,19 @@ fn normalized_relative_path(dest_root: &Path, local_dest: &Path, fallback_name: 
         .unwrap_or_else(|| fallback_name.to_owned())
 }
 
+/// Only remove directories this run successfully created, and only while empty.
+/// Completed files must survive a later cancellation or connection loss.
+#[derive(Default)]
+struct CreatedPullDirs(Vec<PathBuf>);
+
+impl Drop for CreatedPullDirs {
+    fn drop(&mut self) {
+        for dir in self.0.iter().rev() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
 async fn execute_remote_tree_pull(
     client: &KrpRemoteClient,
     tid: &str,
@@ -8561,15 +8603,33 @@ async fn execute_remote_tree_pull(
     ops: Vec<PlannedRemotePullNode>,
     max_total_bytes: Option<u64>,
     progress: &mut RemoteDragProgressGuard<'_>,
+    control: Option<&TransferControl>,
 ) -> Result<ExecutedRemotePull, String> {
     let mut total_bytes: u64 = 0;
     let mut done_files: usize = 0;
     let mut downloaded_files = Vec::new();
 
-    for op in ops {
+    let mut created = CreatedPullDirs::default();
+    progress.emit_folder_plan(dest_root, &ops);
+    let count = ops.len();
+    for (index, op) in ops.into_iter().enumerate() {
+        let last = index + 1 == count;
+        if let Some(control) = control {
+            control.checkpoint().await?;
+        }
         match op {
             PlannedRemotePullNode::CreateDir { local_dir } => {
-                std::fs::create_dir_all(&local_dir).map_err(|e| e.to_string())?;
+                if last && let Some(control) = control {
+                    control.begin_commit().await?;
+                }
+                if progress.transfer_id.is_some() {
+                    // Another task may have taken this path while planning was paused.
+                    // Never merge an in-progress directory into its destination.
+                    std::fs::create_dir(&local_dir).map_err(|e| e.to_string())?;
+                    created.0.push(local_dir);
+                } else {
+                    std::fs::create_dir_all(&local_dir).map_err(|e| e.to_string())?;
+                }
             }
             PlannedRemotePullNode::DownloadFile {
                 remote_path,
@@ -8586,11 +8646,12 @@ async fn execute_remote_tree_pull(
                 progress.emit_active(true);
 
                 let (_saved, bytes) = client
-                    .download_remote_file_to_path_with_progress(
+                    .download_file_controlled(
                         tid,
                         &remote_path,
-                        &local_dest,
-                        |file_done_bytes, file_total| {
+                        DownloadDestination::TreeEntry { path: &local_dest, last },
+                        control,
+                        &mut |file_done_bytes, file_total| {
                             progress.ensure_min_total(bytes_before_file.saturating_add(file_total));
                             progress.transferred_bytes =
                                 bytes_before_file.saturating_add(file_done_bytes);
@@ -8618,6 +8679,7 @@ async fn execute_remote_tree_pull(
         }
     }
 
+    created.0.clear();
     Ok(ExecutedRemotePull {
         downloaded_files,
         total_bytes,
@@ -8811,6 +8873,7 @@ pub fn sync_remote_clipboard_files_to_local<'a>(
             &session_dir,
             MAX_CLIPBOARD_SYNC_BYTES,
             false,
+            None,
         )
         .await?;
 
@@ -8852,6 +8915,7 @@ pub fn sync_remote_clipboard_files_to_local<'a>(
             ops,
             Some(MAX_CLIPBOARD_SYNC_BYTES),
             &mut progress,
+            None,
         )
         .await?;
         let total_bytes = pulled.total_bytes;
@@ -9019,17 +9083,21 @@ pub fn pull_remote_drag_files_to_local<'a>(
             0,
         )
         .with_transfer_id(transfer_id);
+        let id = resolve_transfer_id(progress.transfer_id.clone());
+        let mut task = TransferRegistration::start(&window, &id, &client)?;
         progress.emit_active(true);
 
-        let (top_level_paths, ops, planned_bytes, total_files) = plan_remote_tree_pull(
+        let plan = plan_remote_tree_pull(
             &client,
             &tid,
             &unique_paths,
             &dest_root,
             MAX_DROP_BATCH_BYTES,
             true,
+            Some(&task.control),
         )
-        .await?;
+        .await;
+        let (top_level_paths, ops, planned_bytes, total_files) = task.check(plan)?;
 
         let show_progress = planned_bytes > 0 || total_files >= 1;
         if show_progress {
@@ -9038,8 +9106,17 @@ pub fn pull_remote_drag_files_to_local<'a>(
             progress.finish();
             progress.set_disabled();
         }
-        let pulled =
-            execute_remote_tree_pull(&client, &tid, &dest_root, ops, None, &mut progress).await?;
+        let result = execute_remote_tree_pull(
+            &client,
+            &tid,
+            &dest_root,
+            ops,
+            None,
+            &mut progress,
+            Some(&task.control),
+        )
+        .await;
+        let pulled = task.check(result)?;
         let _ = &pulled.downloaded_files;
         let total_bytes = pulled.total_bytes;
         progress.finish();
@@ -9048,7 +9125,7 @@ pub fn pull_remote_drag_files_to_local<'a>(
             .into_iter()
             .filter(|p| std::path::Path::new(p).exists())
             .collect();
-        let seq = if staged_paths.is_empty() {
+        let seq = if progress.transfer_id.is_some() || staged_paths.is_empty() {
             0
         } else {
             match write_local_clipboard_files_blocking(staged_paths.clone()).await {
@@ -9123,43 +9200,49 @@ pub async fn start_native_file_drag(
 }
 
 #[tauri::command]
-pub async fn reveal_local_path_in_folder(local_path: String) -> Result<(), String> {
+pub async fn reveal_local_path_in_folder(
+    local_path: String,
+    open_directory: Option<bool>,
+) -> Result<(), String> {
     Box::pin(async move {
-        let p = PathBuf::from(local_path.trim());
-        if !p.exists() {
-            return Err("本地文件或目录不存在".to_owned());
-        }
         tokio::task::spawn_blocking(move || {
+            let path = PathBuf::from(local_path);
+            let mut p = path.as_path();
+            if !p.is_absolute() {
+                return Err("本地路径无效".to_owned());
+            }
+            // A pending download has only a destination directory. Never launch a file in its place.
+            let mut open_folder = open_directory.unwrap_or(false);
+            if !p.exists() {
+                p = p.parent().ok_or_else(|| "本地文件或目录不存在".to_owned())?;
+                open_folder = true;
+            }
+            if open_folder && !p.is_dir() {
+                return Err("本地目录不存在".to_owned());
+            }
             #[cfg(target_os = "macos")]
             {
-                let _ = std::process::Command::new("/usr/bin/open")
-                    .arg("-R")
-                    .arg(&p)
-                    .spawn()
-                    .map_err(|e| e.to_string())?;
+                let mut cmd = std::process::Command::new("/usr/bin/open");
+                if !open_folder {
+                    cmd.arg("-R");
+                }
+                cmd.arg(p).spawn().map_err(|e| e.to_string())?;
             }
             #[cfg(target_os = "windows")]
             {
-                let _ = std::process::Command::new("explorer.exe")
-                    .arg(format!("/select,{}", p.display()))
-                    .spawn()
-                    .map_err(|e| e.to_string())?;
+                let mut cmd = std::process::Command::new("explorer.exe");
+                if !open_folder {
+                    cmd.arg("/select,");
+                }
+                cmd.arg(p).spawn().map_err(|e| e.to_string())?;
             }
             #[cfg(target_os = "linux")]
             {
-                let target_dir = if p.is_dir() {
-                    p.as_path()
-                } else {
-                    p.parent().unwrap_or(p.as_path())
-                };
+                let target_dir = if p.is_dir() { p } else { p.parent().unwrap_or(p) };
                 let _ = std::process::Command::new("xdg-open")
                     .arg(target_dir)
                     .spawn()
                     .map_err(|e| e.to_string())?;
-            }
-            #[cfg(any(target_os = "ios", target_os = "android"))]
-            {
-                let _ = p;
             }
             Ok::<(), String>(())
         })
@@ -9405,10 +9488,12 @@ async fn ensure_remote_app_ready_inner(
 
 #[tauri::command]
 pub fn stage_local_package_chunk(
+    window: tauri::WebviewWindow,
     upload_id: String,
     file_name: String,
     chunk: Vec<u8>,
     reset: bool,
+    disposable: Option<bool>,
     state: State<'_, RemoteAppState>,
 ) -> Result<String, String> {
     use std::io::Write;
@@ -9432,6 +9517,15 @@ pub fn stage_local_package_chunk(
         .collect();
     if safe_id.is_empty() {
         return Err("invalid upload_id".into());
+    }
+    if disposable.unwrap_or(false) {
+        return window.state::<TransferRegistry>().stage_chunk(
+            (window.label().to_owned(), safe_id),
+            &state.data_dir,
+            &safe_name,
+            &chunk,
+            reset,
+        );
     }
     let dir = state.data_dir.join("uploads").join(&safe_id);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -9488,6 +9582,10 @@ struct RemoteFileTransferProgressEvent<'a> {
     transferred_bytes: u64,
     total_bytes: u64,
     active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    folder_files: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    folder_done: Option<usize>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9511,6 +9609,8 @@ fn emit_file_transfer_progress(
             transferred_bytes,
             total_bytes,
             active,
+            folder_files: None,
+            folder_done: None,
         },
     );
 }
@@ -9697,16 +9797,17 @@ async fn push_local_file_to_remote_inner(
     let progress = FileTransferProgressGuard::new(&window, &tid, &client.host_id, "upload");
     let mut on_progress = |done: u64, total: u64| progress.on_progress(done, total);
     let path = PathBuf::from(&file_path);
-    let (detail, instant_dedup_hit) = client
-        .upload_and_push_file_to_with_progress(
+    let mut task = TransferRegistration::start(&window, &tid, &client)?;
+    let result = client
+        .upload_file_controlled(
             &path,
             &target_id,
             dest_dir.as_deref(),
-            None,
-            false,
-            Some(&mut on_progress),
+            &task.control,
+            &mut on_progress,
         )
-        .await?;
+        .await;
+    let (detail, instant_dedup_hit) = task.check(result)?;
     progress.finish(None);
     Ok(RemoteInstallOutcome {
         package_name: None,
@@ -9997,14 +10098,20 @@ async fn pull_remote_file_to_local_inner(
 ) -> Result<RemoteInstallOutcome, String> {
     let client = get_client(&state, &host_id)?;
     let tid = resolve_transfer_id(transfer_id);
+    let mut task = TransferRegistration::start(&window, &tid, &client)?;
     let progress = FileTransferProgressGuard::new(&window, &tid, &client.host_id, "download");
     progress.on_progress(0, 0);
     let dir = resolve_local_browse_dir(local_dir.as_deref().or(Some("@downloads")), &state);
-    let (saved_path, bytes) = client
-        .download_remote_file_to_dir_with_progress(&target_id, &remote_path, &dir, |done, total| {
-            progress.on_progress(done, total);
-        })
-        .await?;
+    let result = client
+        .download_file_controlled(
+            &target_id,
+            &remote_path,
+            DownloadDestination::Directory(&dir),
+            Some(&task.control),
+            &mut |done, total| progress.on_progress(done, total),
+        )
+        .await;
+    let (saved_path, bytes) = task.check(result)?;
     progress.finish(Some(bytes));
     Ok(RemoteInstallOutcome {
         package_name: None,
@@ -15674,7 +15781,7 @@ mod ipc_stack_budget_tests {
             ),
             (
                 "reveal_local_path_in_folder",
-                ret_sz_1::<_, _>(reveal_local_path_in_folder),
+                ret_sz_2::<_, _, _>(reveal_local_path_in_folder),
             ),
             (
                 "release_remote_modifiers",

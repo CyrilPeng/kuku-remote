@@ -3840,13 +3840,21 @@ static void kuku_ios_sync_safe_area_css_vars_on_main(UIView *webView) {
     double right = insets.right > 0.0 ? (double)insets.right : 0.0;
     double bottom = insets.bottom > 0.0 ? (double)insets.bottom : 0.0;
     double left = insets.left > 0.0 ? (double)insets.left : 0.0;
+    BOOL isLegacyBackdrop = ([NSProcessInfo processInfo].operatingSystemVersion.majorVersion < 17);
     NSString *js = [NSString stringWithFormat:
         @"(function(){var r=document&&document.documentElement;if(!r||!r.style)return;"
          "r.style.setProperty('--kuku-safe-top','%.2fpx');"
          "r.style.setProperty('--kuku-safe-right','%.2fpx');"
          "r.style.setProperty('--kuku-safe-bottom','%.2fpx');"
-         "r.style.setProperty('--kuku-safe-left','%.2fpx');})();",
-        top, right, bottom, left];
+         "r.style.setProperty('--kuku-safe-left','%.2fpx');"
+         "%@})();",
+        top,
+        right,
+        bottom,
+        left,
+        isLegacyBackdrop
+            ? @"r.dataset.iosLegacyBackdrop='1';"
+            : @"delete r.dataset.iosLegacyBackdrop;"];
     kuku_ios_eval_js_on_main(js);
 }
 

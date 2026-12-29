@@ -95,6 +95,7 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
     .replace(/^Error:\s*/i, "")
     .trim();
   if (!raw) return t("errors.genericOperationFailed");
+  if (raw === "file_transfer_control_unavailable") return t("transferQueue.controlUnavailable");
 
   if (raw.startsWith("PINNED_DIRECT_FAILED|")) {
     const parts = raw.split("|");

@@ -6,12 +6,35 @@ All notable bug fixes, enhancements, and release notes are documented in this fi
 
 ### Test builds
 - **[构建 · `ci`]** 在测试分支运行文件传输回归测试和多语言检查，生成 Windows x64 完整版社区安装包与 SHA-256 校验值。
+- **[测试 · `transfer`]** 增加队列控制、本机路径定位、旧端兼容和 KRP 回环传输测试，验证暂停、取消和临时文件清理。
+
+### ✨ Features
+- **`transfer`** Manage individual files, folders and batches in a resizable queue below the file panes. Pause, resume or cancel transfers on one device or across devices, retry or remove records, and reveal the original upload or saved download on the controller.
+- **[新增 · `transfer`]** 文件浏览器下方新增可调整高度的全宽队列，可按当前设备或全部设备管理文件、文件夹和分发批次，支持单项和批量暂停、继续、取消，以及重试、删除记录和在控制端定位发送或接收的文件。
 
 ### 🐛 Bug Fixes
+- **`transfer`** Stop active transfers at chunk boundaries and clean up partial files on cancellation. Keep paused jobs on the same connection and indicate when a peer lacks upload cancellation support.
+- **[修复 · `transfer`]** 修复运行中的任务取消后仍可能继续传输、分发任务取消后仍可能入队的问题。暂停后保留同一连接上的传输进度，取消时清理临时文件，旧版被控端缺少上传取消能力时提示升级。
 - **`transfer`** Keep other devices' desktop, audio and picture-in-picture state when cancelling or disconnecting a file transfer connection. Apply lock on exit only to desktop sessions.
 - **[修复 · `transfer`]** 取消文件连接或断开传输设备时保留其他设备的画中画、声音和桌面状态，纯文件连接不触发桌面退出锁屏。
 - **`transfer`**: Start file transfers directly from LAN discovery, saved devices, IP addresses or device IDs. Keep the file browser and its queue independent of desktop selection and window closure. Retry empty target lists and resume queued work after reconnection.
 - **[修复 · `transfer`]** 支持从局域网发现、最近连接、IP 地址和设备 ID 直接发起文件传输。文件浏览与桌面分别选择目标，关闭桌面或小窗时保留文件浏览和传输队列，首次获取目标为空时支持重新获取，连接恢复后重试传输。
+
+## [v0.1.9.055] - 2026-12-29
+
+> **Merge Windows Default-desktop LockApp curtain probe (PR #128) and fix iOS 16 WebKit GPUProcess blur stall & white-screen crash (#127)** · 合入 Windows 锁屏 Default 桌面 LockApp 退幕探测（PR #128）并深度修复 iOS 16 WebKit GPUProcess 毛玻璃蒙版卡顿与白屏（#127）
+
+### 🐛 Bug Fixes
+- **`windows`**: Merge PR #128 (thanks @taogl88, Fixes #111): handle system LockApp.exe on the Default desktop during locked Windows sessions via a credential-free probe with 18s coalescing (still requiring a fresh Winlogon LogonUI verification before submission); also fix German 'neues ' password-change label exclusion and Windows path normalization in i18n:check.
+- **`ios`**: Fix iOS 16.4.x (#127) LAN frame-rate drop, network-info sheet blur bleed, and 'Idle Zero-Data' white-screen Jetsam crash: detect iOS < 17 natively and via UA to switch live-stage overlays and sheets to crisp opaque dark surfaces without real-time backdrop-filter (keeping frosted glass on iOS 17+), cap iOS < 17 2D Canvas backing to 2560x1440, and raise iOS/iPadOS WebCodecs in-flight decode depth from 2 to 4.
+
+### 📋 中文更新说明
+- **[修复 · `windows`]** 合入 PR #128（感谢 @taogl88，Fixes #111）：修复部分 Windows 主机锁屏时钟位于 Default 桌面由系统 LockApp.exe 持有时自动解锁探针被提前拒绝的问题，仅在锁屏无密码探针下安全退幕并做 18 秒防抖（仍须由 Winlogon 焦点密码框校验授权）；同步修复德语密码修改排除词（neues ）单测及 Windows 下 i18n 校验路径反斜杠兼容。
+- **[修复 · `ios`]** 深度修复 iOS 16.4.x（#127）局域网控制掉帧、网络信息抽屉液态蒙版溢出与「静止免流」后白屏退首页问题：针对 iOS < 17 注入原生+UA 双重降级标记，在实时画面舞台悬浮条与底部抽屉切换高不透明深底禁用实时 backdrop-filter 模糊（iOS 17+ 保持毛玻璃）、将 iOS < 17 2D 画布上限收敛至 2560×1440 防 GPUProcess 显存溢出，并将 iOS/iPadOS WebCodecs 并发解码深度由 2 提升至 4 消除 XPC 往返掉帧。
+
+### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
+
+- **[@taogl88](https://github.com/taogl88)** ([#128](https://github.com/kukuvm/kuku-remote/pull/128)): Handle LockApp on the Default desktop before probing Winlogon for Windows lockscreen unlock (#111) · 修复 Windows 锁屏时钟位于 Default 桌面时 LockApp 退幕探测（#111）
 
 ## [v0.1.9.054] - 2026-12-29
 

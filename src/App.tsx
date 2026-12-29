@@ -55,6 +55,7 @@ import {
   getCurrentWindowLabel,
   getNativePluginHostSnapshot,
   getOtaRollbackStatus,
+  hasNativeRuntime,
   isIosClient,
   isWebControllerRuntime,
   listenHostEvent as listen,
@@ -84,6 +85,7 @@ import {
   type FileTransferRunnerHooks,
   type FileTransferTaskSpec,
 } from "./utils/fileTransferStore";
+import { buildFolderUploadTasks } from "./utils/transferPaths";
 import {
   runStageOpWithReconnectRetry,
   StageRemotePullQueue,
@@ -24161,7 +24163,7 @@ export default function App() {
         void remoteApi.startNativeFileDrag(paths);
       }}
       onRevealLocalPath={(path) => {
-        void remoteApi.revealLocalPathInFolder(path);
+        void remoteApi.revealLocalPathInFolder(path).catch(() => showToast(t("transferQueue.locateFailed")));
       }}
       pendingApkDropPrompt={pendingApkDropPrompt}
       onResolveApkDropPrompt={(action) => {
@@ -24553,7 +24555,13 @@ export default function App() {
         remoteApi.pullRemoteFileToLocal(hid, tid, remotePath, localDest, transferId),
       pullRemoteDir: (tid, remotePaths, localDest, hid, transferId) =>
         remoteApi.pullRemoteDragFilesToLocal(tid, remotePaths, localDest, hid, transferId),
-      stageLocalFile: (file) => remoteApi.stageLocalPackageFile(file),
+      ...(hasNativeRuntime() && !window.__KUKU_OHOS__ && {
+        controlFileTransfer: remoteApi.controlFileTransfer,
+        fileTransferCapabilities: remoteApi.fileTransferCapabilities,
+        discardStagedFile: remoteApi.discardStagedFile,
+      }),
+      stageLocalFile: (file, checkpoint) =>
+        remoteApi.stageLocalPackageFile(file, { disposable: true, checkpoint }),
       waitForHostReconnect: waitForStageHostReconnect,
       onBatchFinished: () => setWorkspaceBump((n) => n + 1),
       onToast: showToast,
@@ -24656,32 +24664,15 @@ export default function App() {
             if (dir === "push" && typeof raw.localPath === "string") {
               const destDir = typeof raw.remoteDir === "string" ? raw.remoteDir : "/";
               if (isDir) {
-                const expanded = await remoteApi.expandLocalDropPaths([raw.localPath]).catch(() => []);
-                for (const ex of expanded) {
-                  const rel = ex.relativePath.replace(/\\/g, "/");
-                  const idx = rel.lastIndexOf("/");
-                  const sub = idx > 0 ? `${destDir.replace(/\/+$/, "")}/${rel.slice(0, idx)}` : destDir;
-                  if (ex.isDir) {
-                    specs.push({
-                      kind: "create_remote_dir",
-                      hostId: hid,
-                      targetId: tid,
-                      remoteDir: `${destDir.replace(/\/+$/, "")}/${rel}`,
-                      batchDestDir: destDir,
-                    });
-                  } else {
-                    specs.push({
-                      kind: "upload_local",
-                      hostId: hid,
-                      targetId: tid,
-                      localPath: ex.localPath,
-                      fileName: ex.fileName,
-                      sizeBytes: ex.sizeBytes,
-                      destDir: sub,
-                      batchDestDir: destDir,
-                    });
-                  }
-                }
+                const expanded = await remoteApi.expandLocalDropPaths([raw.localPath]);
+                specs.push(...buildFolderUploadTasks({
+                  hostId: hid,
+                  hostName: hosts.find((host) => host.host_id === hid)?.host_name,
+                  targetId: tid,
+                  folderName: fileName,
+                  folderPath: raw.localPath,
+                  destDir,
+                }, expanded));
               } else {
                 specs.push({
                   kind: "upload_local",
@@ -27996,6 +27987,7 @@ export default function App() {
         selectedOfficialNodeId={selectedOfficialNodeId || null}
         activeHost={connectingTransfer ? null : transferHost}
         activeTarget={connectingTransfer ? null : transferTarget}
+        transferHostId={transferSelection?.hostId ?? transferHost?.host_id}
         fileTransferHooks={fileTransferHooks}
         installingApk={installingApk}
         allFilesAccessGranted={
