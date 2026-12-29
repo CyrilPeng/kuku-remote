@@ -26,15 +26,22 @@ export function resolveDecoderHardwareAcceleration(
 }
 
 const DESKTOP_MAX_IN_FLIGHT_HW_DECODES = 2;
-const ANDROID_MAX_IN_FLIGHT_HW_DECODES = 4;
+const MOBILE_MAX_IN_FLIGHT_HW_DECODES = 4;
 
 /**
  * Resolves the hardware `VideoDecoder` in-flight depth (`2` on Desktop to shave ~33ms of queue
- * latency on Windows/macOS/Linux; `4` on Android so MediaCodec 2-frame DPB pools never starve).
+ * latency on Windows/macOS/Linux; `4` on Android & iOS/iPadOS so MediaCodec 2-frame DPB pools and
+ * Apple `VTDecoderXPCService` cross-process IPC roundtrips on iOS 16.4+ never starve or drop P-frames).
  */
 export function getMaxInFlightHwDecodes(): number {
-  if (typeof navigator !== "undefined" && /\bAndroid\b/i.test(navigator.userAgent)) {
-    return ANDROID_MAX_IN_FLIGHT_HW_DECODES;
+  if (typeof navigator !== "undefined") {
+    const ua = navigator.userAgent || "";
+    const isMobile =
+      /\b(?:Android|iPhone|iPad|iPod)\b/i.test(ua) ||
+      (/Macintosh/i.test(ua) && (navigator.maxTouchPoints ?? 0) > 1);
+    if (isMobile) {
+      return MOBILE_MAX_IN_FLIGHT_HW_DECODES;
+    }
   }
   return DESKTOP_MAX_IN_FLIGHT_HW_DECODES;
 }

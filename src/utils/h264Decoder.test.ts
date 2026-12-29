@@ -23,6 +23,7 @@ import {
   LIVE_H264_PACKET_MAGIC,
   buildAvcCDecoderConfig,
   buildHvcCDecoderConfig,
+  getMaxInFlightHwDecodes,
   minHevcLevelIdcForResolution,
   nextKeyframeRequestBackoffMs,
   resolveAvcCodecLevelIdc,
@@ -1522,6 +1523,53 @@ describe("AVC level floor and keyframe backoff", () => {
       assert.equal(makeDecAt(1080, 2400), "prefer-software");
       // 1440x3200 (4,608,000 > 1200 * 2560 = 3,072,000) -> stays prefer-hardware
       assert.equal(makeDecAt(1440, 3200), "prefer-hardware");
+    } finally {
+      if (origDesc) {
+        Object.defineProperty(globalThis, "navigator", origDesc);
+      } else {
+        delete g.navigator;
+      }
+    }
+  });
+
+  it("uses 4 in-flight hardware decodes on iOS 16.4+, iPadOS and Android while keeping 2 on Desktop (#127)", () => {
+    const g = globalThis as unknown as {
+      navigator?: { userAgent: string; maxTouchPoints?: number };
+    };
+    const origDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    try {
+      const check = (ua: string, maxTouchPoints: number, expected: number) => {
+        Object.defineProperty(globalThis, "navigator", {
+          value: { userAgent: ua, maxTouchPoints },
+          configurable: true,
+        });
+        assert.equal(getMaxInFlightHwDecodes(), expected, ua);
+      };
+      check(
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 16_4_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+        5,
+        4
+      );
+      check(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.4 Safari/605.1.15",
+        5,
+        4
+      );
+      check(
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36",
+        5,
+        4
+      );
+      check(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+        0,
+        2
+      );
+      check(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0",
+        0,
+        2
+      );
     } finally {
       if (origDesc) {
         Object.defineProperty(globalThis, "navigator", origDesc);

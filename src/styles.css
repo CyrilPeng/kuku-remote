@@ -9139,3 +9139,32 @@ canvas[data-crisp-webkit="1"] {
   background: var(--muted);
   color: var(--foreground);
 }
+
+/* iOS 16 (< 17) WebKit GPUProcess compatibility (#127):
+ * Compositing real-time `backdrop-filter: blur(...)` overlays (sheet, bottom bar, floating HUD/edge
+ * pills) directly on top of a live 3x Retina `<canvas>` receiving `drawImage(VideoFrame)` exhausts
+ * WebKit 16 `GPUProcess` IOSurfaces, causing a frosted-blur mask bleed over the network info sheet,
+ * frame stalls ("静止免流"), and Jetsam white-screen termination. Use crisp opaque dark surfaces on
+ * iOS < 17 while preserving full frosted glass on iOS 17+. */
+:root[data-ios-legacy-backdrop="1"] .kr-kuku-sheet,
+:root[data-ios-legacy-backdrop="1"] .kr-kuku-sheet-backdrop,
+:root[data-ios-legacy-backdrop="1"] .kr-stage-main .kr-kuku-bottom-bar,
+:root[data-ios-legacy-backdrop="1"] .kr-stage-main .kr-kuku-edge-zones,
+:root[data-ios-legacy-backdrop="1"] .kr-stage-main .kr-kuku-edge-zones *,
+:root[data-ios-legacy-backdrop="1"] .kr-stage-main .kr-kuku-top-hud-group,
+:root[data-ios-legacy-backdrop="1"] .kr-stage-main .kr-kuku-top-hud-group *,
+:root[data-ios-legacy-backdrop="1"] .kr-stage-main .kr-kuku-floating-ctl,
+:root[data-ios-legacy-backdrop="1"] .kr-stage-main .kr-kuku-edge-display-switcher {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+:root[data-ios-legacy-backdrop="1"] .kr-kuku-sheet {
+  background: rgba(18, 20, 28, 0.96) !important;
+}
+
+:root[data-ios-legacy-backdrop="1"] .kr-stage-main .kr-kuku-bottom-bar,
+:root[data-ios-legacy-backdrop="1"] .kr-stage-main .kr-kuku-edge-zones button,
+:root[data-ios-legacy-backdrop="1"] .kr-stage-main .kr-kuku-top-hud-group > * {
+  background: rgba(15, 19, 28, 0.94) !important;
+}
