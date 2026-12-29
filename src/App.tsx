@@ -6710,11 +6710,21 @@ export default function App() {
             .catch(() => {});
           return;
         }
+        const relayId = selectedSelfHostedLatestRef.current;
+        const probeHost = isAndroidMobile && curStageHostId && !document.hidden &&
+          relayId !== OFFICIAL_RELAY_OVERRIDE_ID && (relayId || privateCloudLatestRef.current?.enabled) &&
+          !manualDisconnectIdsRef.current.has(curStageHostId) && !stageReconnectingBusyRef.current &&
+          zeroFrameRelayFailoverPromiseRef.current?.hostId !== curStageHostId &&
+          handoffHoldRef.current?.hostId !== curStageHostId
+          ? curStageHostId : null;
         void remoteApi
-          .resetNetworkStack(null, true)
+          .resetNetworkStack(probeHost, true)
           .then(async (nicActuallyChanged) => {
             if (!nicActuallyChanged) {
               return;
+            }
+            if (probeHost) {
+              logDiag("info", "reconnect.nic", "phase=refresh");
             }
             setSilentUpgradeEpoch((n) => n + 1);
             await refreshHosts();
@@ -6769,7 +6779,7 @@ export default function App() {
       window.removeEventListener("offline", handleNetSwitch);
       navConn?.removeEventListener?.("change", handleNetSwitch);
     };
-  }, [refreshHosts]);
+  }, [refreshHosts, isAndroidMobile]);
 
   // 5-Attempt (`1/5` .. `5/5`) Stage Auto-Reconnect Loop across Wi-Fi / 5G / Relay / LAN switches (图 3)
   const handoffHoldForActiveHost = Boolean(
@@ -7150,6 +7160,9 @@ export default function App() {
                 isAndroidMobile && !lanOnlyMode && !meshNode && !lanHit && !dialFailed &&
                 hasSelfHosted && normalizePeerOrHostIdInput(hostId)?.toLowerCase().startsWith("kcremote-");
               if ((meshNode && !skipDeadMeshDial) || resolveByHostId) {
+                if (resolveByHostId) {
+                  logDiag("info", "reconnect.peer", `attempt=${attempt} phase=resolve`);
+                }
                 const connect = meshNode
                   ? remoteApi.smartConnectMeshNode(
                     meshNode,

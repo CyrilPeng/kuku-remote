@@ -2141,7 +2141,66 @@ async fn reset_remote_network_stack_inner(
         });
     }
     state.cloud.reconnect_now();
+    #[cfg(target_os = "android")]
+    if only_if_changed
+        && let Some(host) = evict_host_id.as_deref()
+    {
+        recheck_android_wan_session(&state, host, cur_hash).await;
+    }
     Ok(true)
+}
+
+#[cfg(target_os = "android")]
+async fn recheck_android_wan_session(state: &RemoteAppState, host: &str, nic_hash: u64) {
+    let Some(client) = state
+        .clients
+        .lock()
+        .ok()
+        .and_then(|map| map.get(host).cloned())
+    else {
+        return;
+    };
+    if !client.is_connected()
+        || client.direct_network() != Some(kuku_remote::DirectNetwork::Wan)
+        || client.has_disruptive_live_workloads()
+    {
+        return;
+    }
+    // A normal control ping is sent every 2 s. Leave recently responsive sessions alone.
+    const STALE_MS: u64 = 3_000;
+    let Some(age) = client.last_pong_age_ms().filter(|age| *age >= STALE_MS) else {
+        return;
+    };
+    let leg = client.active_leg_id();
+    let started = std::time::Instant::now();
+    // The RTT helper can return a cached sample on timeout. Only fresh control traffic
+    // proves the old connection survived a network switch.
+    let _ = client
+        .probe_steady_rtt_ms(std::time::Duration::from_millis(800))
+        .await;
+    let elapsed = started.elapsed().as_millis();
+    let stale = elapsed < 2_000
+        && !client.has_disruptive_live_workloads()
+        && state.clients.lock().ok().is_some_and(|mut map| {
+            if state.last_net_reset_nic_hash.load(std::sync::atomic::Ordering::SeqCst) != nic_hash
+                || !map.get(host).is_some_and(|cur| Arc::ptr_eq(cur, &client))
+                || !client.is_connected()
+                || client.active_leg_id() != leg
+                || client.last_pong_age_ms().is_none_or(|ms| ms < STALE_MS)
+            {
+                return false;
+            }
+            map.remove(host);
+            true
+        });
+    if stale {
+        client.disconnect();
+    }
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "reconnect.nic",
+        &format!("control_age_ms={age} probe_ms={elapsed} evicted={stale}"),
+    );
 }
 
 #[tauri::command]
