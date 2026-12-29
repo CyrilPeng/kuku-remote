@@ -4120,6 +4120,7 @@ fn run_gui_app() {
             commands::set_local_network_profile_override,
             cloud_commands::sync_dynamic_network_profile,
             commands::list_saved_bookmarks,
+            commands::saved_host_presence,
             commands::remove_saved_bookmark,
             commands::update_saved_host_endpoints,
             commands::reset_host_trust,

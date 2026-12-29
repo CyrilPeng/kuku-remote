@@ -28954,6 +28954,11 @@ export default function App() {
           >
             {activeSection === "devices" && (
               <DeviceDashboard
+                presenceRelayId={
+                  isAndroidMobile && effectiveSelfHostedRelayId !== OFFICIAL_RELAY_OVERRIDE_ID
+                    ? effectiveSelfHostedRelayId || (privateCloud?.enabled ? "private-cloud" : null)
+                    : null
+                }
                 t={t}
                 isMobile={isMobileUi}
                 cloudEnabled={cloudEnabled}

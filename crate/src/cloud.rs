@@ -2854,6 +2854,22 @@ async fn resolve_self_hosted_peer_fast(
     }
 }
 
+/// Look up a saved peer without opening a session or announcing controller endpoints.
+pub async fn self_hosted_peer_presence(
+    sh: &SelfHostedRelayNode,
+    host_id: &str,
+    peer_code: &str,
+) -> Option<bool> {
+    let ws = kuku_proto::normalize_private_node_ws_url(&sh.ws_url).ok()?;
+    let key = kuku_proto::validate_self_hosted_access_key(sh.access_token.as_deref()).ok()?;
+    verify_self_hosted_pubkey_if_pinned(sh).await.ok()?;
+    match resolve_self_hosted_peer_fast(sh, &ws, &key, peer_code).await.ok()? {
+        SelfHostedPeerLookup::Found(peer) if peer.device_id == host_id => Some(true),
+        SelfHostedPeerLookup::ConfirmedOffline9Digit => Some(false),
+        _ => None,
+    }
+}
+
 /// Zero-login Smart Connect for self-hosted `kuku-relay` nodes:
 /// - Resolves the target peer's LAN / IPv6 / UPnP / STUN WAN candidates & pinned Ed25519 host key,
 /// - Executes the full Direct-P2P + Built-in STUN + `/v1/self-hosted/punch` NAT Hole-Punching +

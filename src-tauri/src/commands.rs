@@ -2145,6 +2145,27 @@ async fn reset_remote_network_stack_inner(
 }
 
 #[tauri::command]
+pub async fn saved_host_presence(
+    host_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<Option<bool>, String> {
+    kuku_remote_backend::ops::ensure_not_agent_only_mode(&state)?;
+    if state.is_lan_only_mode() || host_id == state.device_id || !is_host_device_id(&host_id) {
+        return Ok(None);
+    }
+    let Some(relay) = resolve_preferred_self_hosted_relay(&state, None) else {
+        return Ok(None);
+    };
+    let code = state.bookmarks.read().ok().and_then(|bookmarks| {
+        bookmarks.iter().find(|bm| bm.host_id == host_id).map(|bm| {
+            bm.peer_code.clone().unwrap_or_else(|| kuku_proto::derive_peer_code(&host_id))
+        })
+    });
+    let Some(code) = code else { return Ok(None) };
+    Ok(kuku_remote::cloud::self_hosted_peer_presence(&relay, &host_id, &code).await)
+}
+
+#[tauri::command]
 pub fn list_saved_bookmarks(state: State<'_, RemoteAppState>) -> Vec<SavedHostBookmark> {
     state
         .bookmarks
