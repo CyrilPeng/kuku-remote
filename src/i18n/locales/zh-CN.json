@@ -1381,6 +1381,8 @@
     "errVirtualDisplayWin10AdapterInitFailed": "Windows 10 虚拟显示器初始化失败：已自动尝试兼容驱动，但系统未暴露可用显示输出。请检查 Windows 更新、更新显卡驱动或重启系统后重试。"
   },
   "transferQueue": {
+    "commitUnknown": "未收到上传完成确认，请先检查远端目录再决定是否重试。",
+    "cleanupFailed": "临时文件清理失败，请检查传输目录。",
     "confirmRestricted": "另有 {count} 项传输暂不支持取消，将继续执行。",
     "confirmPending": "同时停止正在准备的 {count} 个分发批次。",
     "pending": "正在准备 {count} 个分发批次",

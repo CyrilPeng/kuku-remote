@@ -238,6 +238,25 @@ void describe("file transfer queue controls", () => {
     assert.equal(currentJob(b).detail, "upload_cleanup_failed: peer disconnected");
   });
 
+  void it("never retries or reports cancellation when the upload commit reply was lost", async () => {
+    const commit = createDeferred<typeof success>();
+    let reconnects = 0;
+    const hooks = runner({
+      pushLocalFile: () => commit.promise,
+      controlFileTransfer: async () => "finished",
+      waitForHostReconnect: async () => { reconnects += 1; return true; },
+    });
+    const { jobIds: [a, b] } = enqueueFileTransferTasks([upload("a", "a"), upload("b", "b")], hooks);
+    await flushMicrotasks(1);
+    controlFileTransferJobs([a], "cancel");
+    await flushMicrotasks(1);
+    commit.reject("upload_commit: remote RPC timed out");
+    await flushMicrotasks(1);
+    assert.equal(currentJob(a).status, "error");
+    assert.equal(currentJob(b).status, "error");
+    assert.equal(reconnects, 0);
+  });
+
   void it("retains a paused task through disconnection and ignores stale progress after retry", async () => {
     const first = createDeferred<typeof success>();
     const retry = createDeferred<typeof success>();
@@ -272,6 +291,31 @@ void describe("file transfer queue controls", () => {
     retry.resolve(success);
     await flushMicrotasks(1);
     assert.equal(currentJob(id).status, "done");
+  });
+
+  void it("starts a fresh reconnect check after a pause outlasts the previous wait", async () => {
+    const previous = createDeferred<boolean>();
+    let attempts = 0;
+    let waits = 0;
+    const hooks = runner({
+      pushLocalFile: async () => {
+        if (++attempts === 1) throw new Error("remote peer disconnected");
+        return success;
+      },
+      waitForHostReconnect: async () => ++waits === 1 ? previous.promise : true,
+    });
+    const { jobIds } = enqueueFileTransferTasks([upload("a")], hooks);
+    await flushMicrotasks(1);
+    assert.equal(currentJob(jobIds[0]).status, "reconnecting");
+    controlFileTransferJobs(jobIds, "pause");
+    previous.resolve(false);
+    await flushMicrotasks(1);
+    assert.equal(currentJob(jobIds[0]).status, "paused");
+    controlFileTransferJobs(jobIds, "resume");
+    await flushMicrotasks(1);
+    assert.equal(currentJob(jobIds[0]).status, "done");
+    assert.equal(waits, 2);
+    assert.equal(attempts, 2);
   });
 
   void it("can cancel a reconnect immediately and never re-dispatch it on a late reconnect", async () => {

@@ -1382,6 +1382,8 @@
     "errVirtualDisplayWin10AdapterInitFailed": "Échec d'initialisation de l'écran virtuel Windows 10 : le pilote compatible a été tenté automatiquement, mais Windows n'a exposé aucune sortie exploitable. Vérifiez Windows Update, mettez à jour le pilote graphique ou redémarrez avant de réessayer."
   },
   "transferQueue": {
+    "commitUnknown": "Envoi non confirmé. Vérifiez le dossier distant avant de réessayer.",
+    "cleanupFailed": "Échec du nettoyage des fichiers temporaires. Vérifiez le dossier de transfert.",
     "confirmRestricted": "Les {count} autres transferts ne peuvent pas être annulés et se poursuivront.",
     "confirmPending": "Arrêter aussi les {count} lots en préparation.",
     "pending": "Préparation de {count} lots",

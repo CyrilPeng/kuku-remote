@@ -7804,13 +7804,14 @@ export default function App() {
     }, 4200);
   }, []);
 
-  const waitForStageHostReconnect = useCallback(async (hostId: string): Promise<boolean> => {
+  const waitForStageHostReconnect = useCallback(async (hostId: string, signal?: AbortSignal): Promise<boolean> => {
     if (hostsLatestRef.current.some((h) => h.host_id === hostId && h.connected)) {
       await new Promise((resolve) => window.setTimeout(resolve, 650));
+      if (signal?.aborted) return false;
       await refreshHostsRef.current?.().catch(() => {});
     }
     const deadline = Date.now() + 25_000;
-    while (Date.now() < deadline) {
+    while (!signal?.aborted && Date.now() < deadline) {
       if (manualDisconnectIdsRef.current.has(hostId)) {
         return false;
       }

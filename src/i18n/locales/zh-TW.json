@@ -1382,6 +1382,8 @@
     "errVirtualDisplayWin10AdapterInitFailed": "Windows 10 虛擬顯示器初始化失敗：已自動嘗試相容驅動，但系統未能顯示可用的虛擬輸出。請檢查 Windows Update、更新顯示卡驅動或重新啟動後重試。"
   },
   "transferQueue": {
+    "commitUnknown": "未收到上傳完成確認，請先檢查遠端資料夾再決定是否重試。",
+    "cleanupFailed": "無法清理暫存檔案，請檢查傳輸資料夾。",
     "confirmRestricted": "另有 {count} 項傳輸暫不支援取消，將繼續執行。",
     "confirmPending": "一併停止準備中的 {count} 個分發批次。",
     "pending": "正在準備 {count} 個分發批次",

@@ -1382,6 +1382,8 @@
     "errVirtualDisplayWin10AdapterInitFailed": "Falha ao inicializar o adaptador de tela virtual no Windows 10: o driver compatível foi tentado automaticamente, mas o Windows não expôs uma saída utilizável. Verifique o Windows Update, atualize o driver de vídeo ou reinicie e tente novamente."
   },
   "transferQueue": {
+    "commitUnknown": "O envio não foi confirmado. Verifique a pasta remota antes de tentar novamente.",
+    "cleanupFailed": "Não foi possível excluir os arquivos temporários. Verifique a pasta de transferência.",
     "confirmRestricted": "Outras {count} transferências não podem ser canceladas e continuarão.",
     "confirmPending": "Interromper também {count} lotes em preparação.",
     "pending": "Preparando {count} lotes",

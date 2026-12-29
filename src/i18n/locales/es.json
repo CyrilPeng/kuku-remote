@@ -1382,6 +1382,8 @@
     "errVirtualDisplayWin10AdapterInitFailed": "Error al inicializar el adaptador de pantalla virtual en Windows 10: se probó automáticamente el controlador compatible, pero Windows no expuso ninguna salida utilizable. Revisa Windows Update, actualiza el controlador de gráficos o reinicia e inténtalo de nuevo."
   },
   "transferQueue": {
+    "commitUnknown": "No se confirmó la carga. Comprueba la carpeta remota antes de reintentar.",
+    "cleanupFailed": "No se pudieron limpiar los archivos temporales. Comprueba la carpeta de transferencia.",
     "confirmRestricted": "Otras {count} transferencias no se pueden cancelar y continuarán.",
     "confirmPending": "También se detendrán {count} lotes en preparación.",
     "pending": "Preparando {count} lotes",
