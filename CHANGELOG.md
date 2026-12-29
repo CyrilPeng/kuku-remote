@@ -2,6 +2,12 @@
 
 All notable bug fixes, enhancements, and release notes are documented in this file.
 
+## [Unreleased]
+
+### 🐛 Bug Fixes
+- **`transfer`**: Start file transfers directly from LAN discovery, saved devices, IP addresses or device IDs. Keep the file browser and its queue independent of desktop selection and window closure. Retry empty target lists and resume queued work after reconnection.
+- **[修复 · `transfer`]** 支持从局域网发现、最近连接、IP 地址和设备 ID 直接发起文件传输。文件浏览与桌面分别选择目标，关闭桌面或小窗时保留文件浏览和传输队列，首次获取目标为空时支持重新获取，连接恢复后重试传输。
+
 ## [v0.1.9.054] - 2026-12-29
 
 > **Add clickable 64px collapsed Vega icon rail, full-height mobile swipe quick-jump tray, adaptive odd/even bottom bar & page transitions, Tune WAN P2P RTX cache & RTT-aware PLI pacing, fix Android passive screen wake, legacy WebView feedback modal & topbar HUD toggle, Fix birthday-punched NAT UDP RTX/probe reply socket mismatch and frame_ws WAN PLI storms & 2 More Updates** · 优化桌面 64px 可点击收缩图标轨、移动端内嵌满高左滑快跳、奇偶自适应底栏与页面转场动效、优化广域网 P2P NACK 重传与 PLI 节流、修复 Android 被控锁屏后反复亮屏及旧版 WebView 反馈弹窗与顶栏指标开关、修复 5G 对称 NAT 生日打洞下 UDP RTX/探针回包走错端口与 frame_ws 广域网 PLI 风暴等 5 项更新

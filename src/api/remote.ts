@@ -1867,6 +1867,10 @@ export const remoteApi = {
     return invoke<void>("disconnect_remote_host", { hostId });
   },
 
+  setFileTransferHosts(hostIds: string[]): Promise<void> {
+    return invoke<void>("set_file_transfer_hosts", { hostIds });
+  },
+
   /**
    * User-confirmed TOFU re-trust after a `HOST_KEY_CHANGED` mismatch: clears only the pinned host key
    * (and cached session lease). Falls back to `remove_saved_bookmark` on older native cores that do not

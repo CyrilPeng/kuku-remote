@@ -1678,7 +1678,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           </Button>}
           <Button
             variant="ghost"
-            disabled={!selectedItem.online || Boolean(connecting)}
+            disabled={unavailable || connecting}
             onClick={() => onOpenTransfer(selectedItem)}
           >
             <FolderOpen />
@@ -1965,7 +1965,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
             <Button
               type="button"
               variant="outline"
-              disabled={!selectedItem.online || Boolean(connecting)}
+              disabled={unavailable || connecting}
               onClick={() => onOpenTransfer(selectedItem)}
             >
               <Download />
@@ -2174,6 +2174,7 @@ export function WorkbenchDeviceManagerView({
   t,
   items,
   discoveredPeers = [],
+  connecting,
   layout, setLayout,
   searchQuery, setSearchQuery, loading,
   nowMs,
@@ -2201,6 +2202,7 @@ export function WorkbenchDeviceManagerView({
   t: (key: string, params?: Record<string, string | number>) => string;
   items: WorkbenchDeviceItem[];
   discoveredPeers?: DiscoveredPeer[];
+  connecting: boolean;
   layout: "list" | "cards"; setLayout: (layout: "list" | "cards") => void;
   searchQuery: string; setSearchQuery:(value:string)=>void; loading:boolean;
   nowMs: number;
@@ -2474,7 +2476,7 @@ export function WorkbenchDeviceManagerView({
             </DropdownMenuItem>
           )}
           <DropdownMenuItem
-            disabled={!item.online || item.kind === "bookmark"}
+            disabled={connecting || paused || (item.kind !== "bookmark" && !item.online)}
             onSelect={() => onOpenTransfer(item)}
           >
             <FolderOpen />

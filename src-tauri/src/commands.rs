@@ -9909,6 +9909,23 @@ pub async fn delete_local_file(path: String) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+pub fn set_file_transfer_hosts(
+    window: tauri::WebviewWindow,
+    host_ids: Vec<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Only the main window can update file transfer hosts".into());
+    }
+    let mut hosts = state
+        .file_transfer_hosts
+        .lock()
+        .map_err(|_| "file transfer hosts lock poisoned".to_owned())?;
+    *hosts = host_ids.into_iter().collect();
+    Ok(())
+}
+
 /// Lists remote device files & directories over KRP v1 (`ListFiles`).
 #[tauri::command]
 pub async fn list_remote_files(
@@ -16095,6 +16112,7 @@ mod tests {
             silent_upgrade_backoff: Mutex::new(HashMap::new()),
             standalone_windows: Mutex::new(HashMap::new()),
             active_window_streams: Mutex::new(HashMap::new()),
+            file_transfer_hosts: Mutex::new(HashSet::new()),
             window_display_slots: Mutex::new(HashMap::new()),
             stage_window_viewports: RwLock::new(HashMap::new()),
             created_virtual_displays: Mutex::new(HashMap::new()),

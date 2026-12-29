@@ -162,8 +162,18 @@ interface DeviceDashboardProps {
     viewOnly?: boolean
   ) => void;
   onConnectCloudNode: (node: MeshNodeSummary, targetId?: string, viewOnly?: boolean) => void;
-  onConnectAddr: (label: string, addr: string, requiresPin: boolean, savedPin?: string | null) => void;
-  onConnectPeerId?: (peerCode: string, savedPin?: string | null) => void;
+  onConnectAddr: (
+    label: string,
+    addr: string,
+    requiresPin: boolean,
+    savedPin?: string | null,
+    dest?: "window" | "transfer"
+  ) => void;
+  onConnectPeerId?: (
+    peerCode: string,
+    savedPin?: string | null,
+    dest?: "window" | "transfer"
+  ) => void;
   onPromptPasswordConnect?: (params: {
     label: string;
     meshNode?: MeshNodeSummary;
@@ -954,19 +964,27 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     lanOnlyMode: agentHostStatus?.lan_only_mode,
   });
 
-  const dispatchConnectAction = (label: string, action: BookmarkConnectAction) => {
+  const dispatchConnectAction = (
+    label: string,
+    action: BookmarkConnectAction,
+    dest: "window" | "transfer"
+  ) => {
     if (action.mode === "peer") {
       if (onConnectPeerId) {
-        onConnectPeerId(action.peerId, action.pin);
+        onConnectPeerId(action.peerId, action.pin, dest);
         return;
       }
-      onConnectAddr(label, `peer:${action.peerId}`, false, action.pin);
+      onConnectAddr(label, `peer:${action.peerId}`, false, action.pin, dest);
       return;
     }
-    onConnectAddr(label, action.addr, action.requiresPin, action.pin);
+    onConnectAddr(label, action.addr, action.requiresPin, action.pin, dest);
   };
 
-  const connectSavedBookmark = (bm: SavedHostBookmark, displayBmName: string) => {
+  const connectSavedBookmark = (
+    bm: SavedHostBookmark,
+    displayBmName: string,
+    dest: "window" | "transfer" = "window"
+  ) => {
     const lanPeer = discoveredById.get(bm.host_id);
     const lanPeerAddr = lanPeer && lanPeer.beacon.krp_port > 0 ? lanPeer.addr.trim() : "";
     const action = resolveBookmarkConnectAction({
@@ -976,11 +994,15 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
       peerCode: extractBookmarkPeerCode(bm),
       smartConnectAvailable,
     });
-    dispatchConnectAction(displayBmName, action);
+    dispatchConnectAction(displayBmName, action, dest);
   };
 
-  const connectDiscoveredPeer = (p: DiscoveredPeer, displayLanName: string) => {
-    const matchedBm = dedupedBookmarks.find((b) => b.host_id === p.beacon.host_id);
+  const connectDiscoveredPeer = (
+    p: DiscoveredPeer,
+    displayLanName: string,
+    dest: "window" | "transfer" = "window"
+  ) => {
+    const matchedBm = bookmarksById.get(p.beacon.host_id);
     const action = resolveDiscoveredPeerConnectAction({
       hostId: p.beacon.host_id,
       lanAddr: p.addr,
@@ -989,7 +1011,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
       peerCode: matchedBm ? extractBookmarkPeerCode(matchedBm) : null,
       smartConnectAvailable,
     });
-    dispatchConnectAction(displayLanName, action);
+    dispatchConnectAction(displayLanName, action, dest);
   };
 
   const filteredUnconnectedBookmarks = unconnectedBookmarks.filter(
@@ -2403,6 +2425,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   const lanRowKey = `lan:${p.beacon.host_id}`;
                   const isDesk = isDesktopPeerPlatform(p.beacon.platform);
                   const displayLanName = resolveDisplayName(p.beacon.host_id, p.beacon.host_name);
+                  const openTransfer = () => connectDiscoveredPeer(p, displayLanName, "transfer");
                   return (
                   <SwipeableDeviceRow
                     key={p.beacon.host_id}
@@ -2411,8 +2434,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     onOpenKeyChange={setSwipedRowKey}
                     deleting={deletingRowKey === lanRowKey}
                     transferLabel={t("hosts.swipeTransferAction")}
-                    transferDisabled
+                    transferDisabled={connecting || p.beacon.krp_port <= 0}
                     transferDisabledHint={t("hosts.swipeTransferOfflineHint")}
+                    onTransfer={openTransfer}
                     manageLabel={t("hosts.manageAction")}
                     deleteLabel={t("hosts.deleteAction")}
                     onManage={() => openManageSheet({ kind: "discovered", peer: p, isDesktop: isDesk })}
@@ -2459,6 +2483,12 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           onClick={() => connectDiscoveredPeer(p, displayLanName)}
                         >
                           {t("hosts.connectBtn")}
+                        </Button>
+                        <Button variant="outline" size="sm" type="button"
+                          disabled={connecting || p.beacon.krp_port <= 0}
+                          onClick={openTransfer}
+                        >
+                          {t("proHome.toolFileTransfer")}
                         </Button>
                       </div>
                     </div>
@@ -2513,6 +2543,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           const renderBookmarkCard = (bm: SavedHostBookmark) => {
                 const bmRowKey = `bm:${bm.host_id}`;
                 const displayBmName = resolveDisplayName(bm.host_id, bm.host_name);
+                const openTransfer = () => connectSavedBookmark(bm, displayBmName, "transfer");
                 const lanPeer = discoveredById.get(bm.host_id);
                 const lanPeerAddr = lanPeer && lanPeer.beacon.krp_port > 0 ? lanPeer.addr.trim() : "";
                 const isBmOnline = Boolean(lanPeerAddr);
@@ -2532,8 +2563,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     onOpenKeyChange={setSwipedRowKey}
                     deleting={deletingRowKey === bmRowKey}
                     transferLabel={t("hosts.swipeTransferAction")}
-                    transferDisabled
+                    transferDisabled={connecting}
                     transferDisabledHint={t("hosts.swipeTransferOfflineHint")}
+                    onTransfer={openTransfer}
                     manageLabel={t("hosts.manageAction")}
                     deleteLabel={t("hosts.deleteAction")}
                     onManage={() => openManageSheet({ kind: "bookmark", bookmark: bm })}
@@ -2581,6 +2613,12 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           onClick={() => connectSavedBookmark(bm, displayBmName)}
                         >
                           {t("hosts.connectBtn")}
+                        </Button>
+                        <Button variant="outline" size="sm" type="button"
+                          disabled={connecting}
+                          onClick={openTransfer}
+                        >
+                          {t("proHome.toolFileTransfer")}
                         </Button>
                       </div>
                     </div>
@@ -2910,6 +2948,24 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           }}
                         >
                           {isDesktop ? t("proHome.enterDesktopBtn") : t("proHome.enterPhoneBtn")}
+                        </Button>
+                      )}
+                      {(d.kind === "discovered" || d.kind === "bookmark") && (
+                        <Button
+                          variant="outline"
+                          size="default"
+                          type="button"
+                          disabled={connecting || (d.kind === "discovered" && d.peer.beacon.krp_port <= 0)}
+                          onClick={() => {
+                            closeDetail();
+                            if (d.kind === "discovered") {
+                              connectDiscoveredPeer(d.peer, displayTitle, "transfer");
+                            } else {
+                              connectSavedBookmark(d.bookmark, displayTitle, "transfer");
+                            }
+                          }}
+                        >
+                          {t("proHome.toolFileTransfer")}
                         </Button>
                       )}
                       {(() => {
