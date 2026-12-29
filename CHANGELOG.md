@@ -4,7 +4,13 @@ All notable bug fixes, enhancements, and release notes are documented in this fi
 
 ## [Unreleased]
 
+### ✨ Features
+- **`transfer`** Manage individual files, folders and batches in a resizable queue below the file panes. Pause, resume or cancel transfers on one device or across devices, retry or remove records, and reveal the original upload or saved download on the controller.
+- **[新增 · `transfer`]** 文件浏览器下方新增可调整高度的全宽队列，可按当前设备或全部设备管理文件、文件夹和分发批次，支持单项和批量暂停、继续、取消，以及重试、删除记录和在控制端定位发送或接收的文件。
+
 ### 🐛 Bug Fixes
+- **`transfer`** Stop active transfers at chunk boundaries and clean up partial files on cancellation. Keep paused jobs on the same connection and indicate when a peer lacks upload cancellation support.
+- **[修复 · `transfer`]** 修复运行中的任务取消后仍可能继续传输、分发任务取消后仍可能入队的问题。暂停后保留同一连接上的传输进度，取消时清理临时文件，旧版被控端缺少上传取消能力时提示升级。
 - **`transfer`** Keep other devices' desktop, audio and picture-in-picture state when cancelling or disconnecting a file transfer connection. Apply lock on exit only to desktop sessions.
 - **[修复 · `transfer`]** 取消文件连接或断开传输设备时保留其他设备的画中画、声音和桌面状态，纯文件连接不触发桌面退出锁屏。
 - **`transfer`**: Start file transfers directly from LAN discovery, saved devices, IP addresses or device IDs. Keep the file browser and its queue independent of desktop selection and window closure. Retry empty target lists and resume queued work after reconnection.
