@@ -817,10 +817,19 @@ fn finalize_peer_id_connect(
     client: std::sync::Arc<KrpRemoteClient>,
     transport_kind: TransportPathKind,
     lease_meta: (Option<String>, Option<kuku_proto::MeshNodeSummary>),
-    effective_code_hint: &str,
+    peer_target: &str,
     pin_opt: &mut Option<String>,
 ) -> Result<ConnectedHostView, String> {
     let (direct_addr_for_lease, matched_mesh) = lease_meta;
+    // A short peer code is a routing hint, not the identity of the retained session.
+    let by_host_id = is_host_device_id(peer_target);
+    if by_host_id
+        && kuku_remote::is_current_connect_auto_reconnect()
+        && !client.host_id.eq_ignore_ascii_case(peer_target)
+    {
+        client.disconnect();
+        return Err("reconnect_host_mismatch".into());
+    }
     if client.host_id == state.device_id {
         client.disconnect();
         if let Some(p) = pin_opt.as_mut() {
@@ -845,10 +854,10 @@ fn finalize_peer_id_connect(
         transport_kind,
         client.cached_policy(),
     );
-    let effective_code = if effective_code_hint.is_empty() {
+    let effective_code = if by_host_id || peer_target.is_empty() {
         kuku_proto::derive_peer_code(&client.host_id)
     } else {
-        effective_code_hint.to_owned()
+        peer_target.to_owned()
     };
     let bm_addr = format_bookmark_addr_for_connection(
         transport_kind,
@@ -968,7 +977,7 @@ fn push_unique_direct_endpoint(
 async fn try_direct_lan_peer_connect_by_code(
     raw_trimmed: &str,
     clean_code: &str,
-    effective_code_hint: &str,
+    peer_target: &str,
     local_client_name: &str,
     enforce_lan_policy: bool,
     allow_overlay: bool,
@@ -1110,7 +1119,7 @@ async fn try_direct_lan_peer_connect_by_code(
                     client,
                     TransportPathKind::DirectP2p,
                     (Some(lease_addr), None),
-                    effective_code_hint,
+                    peer_target,
                     pin_opt,
                 ) {
                     Ok(view) => return DirectLanPeerLookupOutcome::Connected(Box::new(view)),
@@ -1175,10 +1184,11 @@ async fn connect_private_cloud_peer_id_inner(
         && let Ok(map) = state.clients.lock()
         && let Some(c) = map.values().find(|c| {
             c.is_connected()
-                && ((!clean_code.is_empty()
-                    && kuku_proto::derive_peer_code(&c.host_id) == clean_code)
-                    || c.host_id.eq_ignore_ascii_case(raw_trimmed)
-                    || c.host_id == clean_code)
+                && (c.host_id.eq_ignore_ascii_case(raw_trimmed)
+                    || (!is_host_id
+                        && !clean_code.is_empty()
+                        && (kuku_proto::derive_peer_code(&c.host_id) == clean_code
+                            || c.host_id == clean_code)))
         })
     {
         kuku_remote_backend::ops::ensure_not_circular_control_target(&state, &c.host_id)?;
@@ -1276,7 +1286,7 @@ async fn connect_private_cloud_peer_id_attempt(
 ) -> Result<ConnectedHostView, String> {
     let local_client_name = crate::resolve_local_device_name(&state.data_dir);
     let allow_overlay = !state.is_lan_only_mode() || state.is_lan_allow_overlay_mesh();
-    let effective_code_hint = if is_host_id { "" } else { clean_code };
+    let peer_target = if is_host_id { raw_trimmed } else { clean_code };
 
     let active_sh_opt = resolve_preferred_self_hosted_relay(state, None);
 
@@ -1438,7 +1448,7 @@ async fn connect_private_cloud_peer_id_attempt(
                 client,
                 transport_kind,
                 (None, Some(matched)),
-                effective_code_hint,
+                peer_target,
                 pin_opt,
             );
         } else if active_sh_opt.is_none() {
@@ -1446,7 +1456,7 @@ async fn connect_private_cloud_peer_id_attempt(
             match try_direct_lan_peer_connect_by_code(
                 raw_trimmed,
                 clean_code,
-                effective_code_hint,
+                peer_target,
                 &local_client_name,
                 false,
                 allow_overlay,
@@ -1473,7 +1483,7 @@ async fn connect_private_cloud_peer_id_attempt(
         match try_direct_lan_peer_connect_by_code(
             raw_trimmed,
             clean_code,
-            effective_code_hint,
+            peer_target,
             &local_client_name,
             false,
             allow_overlay,
@@ -1529,7 +1539,7 @@ async fn connect_private_cloud_peer_id_attempt(
                 match try_direct_lan_peer_connect_by_code(
                     raw_trimmed,
                     clean_code,
-                    effective_code_hint,
+                    peer_target,
                     &local_client_name,
                     false,
                     allow_overlay,
@@ -1557,7 +1567,7 @@ async fn connect_private_cloud_peer_id_attempt(
         client,
         transport_kind,
         (lease_addr, None),
-        effective_code_hint,
+        peer_target,
         pin_opt,
     )
 }
@@ -2598,6 +2608,17 @@ pub async fn connect_remote_host(
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
     kuku_remote_backend::ops::ensure_not_agent_only_mode(&state)?;
+    if is_host_device_id(&addr) {
+        let is_auto = auto_reconnect.unwrap_or(!remember);
+        if is_auto && state.is_lan_only_mode() {
+            return Err("lan_only_mode".into());
+        }
+        return Box::pin(kuku_remote::with_auto_reconnect_connect(
+            is_auto,
+            connect_private_cloud_peer_id_inner(addr, security_pin, state, app),
+        ))
+        .await;
+    }
     let diag_addr = addr.trim().to_owned();
     kuku_proto::record_diag(
         kuku_proto::DiagLevel::Info,
@@ -2701,15 +2722,6 @@ async fn connect_remote_host_inner(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
-    if is_host_device_id(&addr) {
-        return Box::pin(connect_private_cloud_peer_id_inner(
-            addr,
-            security_pin,
-            state,
-            app,
-        ))
-        .await;
-    }
     let clean_addr = format_host_port(&addr, kuku_proto::DEFAULT_KRP_PORT);
     let is_auto = auto_reconnect.unwrap_or(!remember);
     let is_explicit_auto = auto_reconnect == Some(true);
