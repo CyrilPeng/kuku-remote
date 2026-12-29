@@ -63,7 +63,9 @@ jobs:
       - run: node scripts/fetch-official-plugins.mjs --profile offline-full --strict
       - run: pnpm run build
       - name: Verify pause, resume, legacy peers, staging and live KRP cancellation
-        run: cargo test --locked -p kuku-remote -p kuku-remote-app --lib -- file_transfer:: cancelling_a_paused_transfer --nocapture
+        run: >-
+          cargo test --locked -p kuku-remote -p kuku-remote-app --lib --
+          file_transfer:: cancelling_a_paused_transfer --nocapture
 
   windows-x64:
     runs-on: windows-latest

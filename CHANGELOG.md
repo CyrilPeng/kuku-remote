@@ -6,7 +6,7 @@ All notable bug fixes, enhancements, and release notes are documented in this fi
 
 ### Test builds
 - **[构建 · `ci`]** 在测试分支运行文件传输回归测试和多语言检查，生成 Windows x64 完整版社区安装包与 SHA-256 校验值。
-- **[测试 · `transfer`]** 增加队列控制、本机路径定位、旧端兼容和 KRP 回环传输测试，验证暂停、取消和临时文件清理。
+- **[测试 · `transfer`]** 增加队列控制、本机路径定位、旧端兼容和 KRP 回环传输测试，修正工作流对 Rust 测试筛选参数的解析，验证暂停、取消和临时文件清理。
 
 ### ✨ Features
 - **`transfer`** Manage individual files, folders and batches in a resizable queue below the file panes. Pause, resume or cancel transfers on one device or across devices, retry or remove records, and reveal the original upload or saved download on the controller.
