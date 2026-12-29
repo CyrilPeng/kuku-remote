@@ -368,6 +368,22 @@ fn bug_cr_11_ios_bridge_forbids_main_queue_dispatch_sync_and_nested_runloop() {
             "BUG-CR-11 regression: ios_bridge.m:{} spins nested CFRunLoopRunInMode on tao main thread",
             idx + 1
         );
+        assert!(
+            !code.contains("[webView layoutIfNeeded]"),
+            "BUG-CR-11 regression: ios_bridge.m:{} calls synchronous [webView layoutIfNeeded] which can re-enter tao AppState",
+            idx + 1
+        );
+    }
+
+    let crash_path = repo_root().join("shared/kuku-proto/src/crash.rs");
+    if crash_path.exists() {
+        let crash_rs = fs::read_to_string(&crash_path).expect("read shared/kuku-proto/src/crash.rs");
+        assert!(
+            crash_rs.contains("pub fn write_panic_record_preserving_first(")
+                && crash_rs.contains(".create_new(true)")
+                && crash_rs.contains("write_panic_record_preserving_first(&panic_path, &rec)"),
+            "BUG-CR-11 regression: shared/kuku-proto/src/crash.rs must preserve the first panic via create_new(true) so secondary panics never clobber root-cause backtraces"
+        );
     }
 }
 

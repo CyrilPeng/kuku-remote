@@ -7282,7 +7282,8 @@ impl SharedStreamHub {
                     let (init_qmin, init_qmax) = compute_effective_shared_h264_qp_bounds(
                         ew, eh, init_bps, qp_min, qp_max,
                     );
-                    if enc_take.is_none() {
+                    let just_created_enc = enc_take.is_none();
+                    if just_created_enc {
                         let init_res = if want_yuv444 {
                             crate::h264_vt::DualYuv444H264Encoder::new_with_qp(
                                 ew,
@@ -7371,19 +7372,35 @@ impl SharedStreamHub {
                         step_eh,
                         step_enc_fps,
                     );
-                    enc.set_fps(step_enc_fps);
-                    let (eff_qmin, eff_qmax) = compute_shared_step_qp_bounds(
-                        step_ew,
-                        step_eh,
-                        step_bps,
-                        qp_min,
-                        qp_max,
-                        enc_is_sw,
-                        is_auto_bps,
-                        used_static_refinement,
-                    );
-                    enc.set_quality_bounds_for_step(eff_qmin, eff_qmax, used_static_refinement);
-                    enc.set_bitrate(step_bps);
+                    // Avoid redundant Frame-0 dynamic reconfig immediately after encoder creation
+                    // when the active encoder already received the exact initial parameters (`BUG-CR-04`).
+                    if !(just_created_enc
+                        && !enc_is_sw
+                        && out_codec == desired_codec
+                        && !used_static_refinement
+                        && step_enc_fps == encoder_fps
+                        && step_ew == ew
+                        && step_eh == eh
+                        && step_bps == init_bps)
+                    {
+                        enc.set_fps(step_enc_fps);
+                        let (eff_qmin, eff_qmax) = compute_shared_step_qp_bounds(
+                            step_ew,
+                            step_eh,
+                            step_bps,
+                            qp_min,
+                            qp_max,
+                            enc_is_sw,
+                            is_auto_bps,
+                            used_static_refinement,
+                        );
+                        enc.set_quality_bounds_for_step(
+                            eff_qmin,
+                            eff_qmax,
+                            used_static_refinement,
+                        );
+                        enc.set_bitrate(step_bps);
+                    }
                     let t_enc = Instant::now();
                     let enc_res = match enc {
                         SharedVideoEncoder::Single(single) => {

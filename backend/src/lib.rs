@@ -2163,6 +2163,7 @@ impl RemoteAppState {
         if !ro_portable && !piv_locked_boot {
             let _ = fs::create_dir_all(&data_dir);
         }
+        kuku_remote::win_enc::configure_gpu_encoder_crash_guard_dir(&data_dir);
         if !portable_mode && !piv_locked_boot {
             kuku_remote::init_network_profile_cache(&data_dir);
         }
@@ -3245,6 +3246,32 @@ pub fn run_early_headless_cli_if_needed() -> Option<i32> {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
     kuku_proto::register_native_release_key(env!("KUKU_DERIVED_RELEASE_KEY"));
 
+    // Isolated out-of-process NVENC self-test probe (`BUG-CR-04`). Handled before GUI,
+    // single-instance locks, AppImage re-exec, or OTA cleanup so driver SEH 0xC0000005 crashes
+    // stay strictly isolated to this short-lived child process.
+    {
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(pos) = raw_args.iter().position(|a| a == "--probe-nvenc") {
+            #[cfg(target_os = "windows")]
+            {
+                let luid_raw = raw_args.get(pos + 1).map(String::as_str).unwrap_or("0");
+                let luid_hex = luid_raw
+                    .trim()
+                    .trim_start_matches("0x")
+                    .trim_start_matches("0X");
+                let luid = u64::from_str_radix(luid_hex, 16).unwrap_or(0);
+                return Some(kuku_remote::win_enc::nvenc_d3d11::run_isolated_nvenc_probe_cli(
+                    luid,
+                ));
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = pos;
+                return Some(2);
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     {
         if !std::env::args()
@@ -3285,10 +3312,12 @@ pub fn run_early_headless_cli_if_needed() -> Option<i32> {
     {
         let raw_args: Vec<String> = std::env::args().skip(1).collect();
         if raw_args.iter().any(|a| a == "--windows-service") {
+            kuku_remote::win_enc::configure_gpu_encoder_crash_guard_dir(&resolve_remote_data_dir());
             win_service::run_windows_service_entry();
             return Some(0);
         }
         if let Some(pos) = raw_args.iter().position(|a| a == "--uac-desktop-worker") {
+            kuku_remote::win_enc::configure_gpu_encoder_crash_guard_dir(&resolve_remote_data_dir());
             let desk = raw_args
                 .get(pos + 1)
                 .map(String::as_str)
@@ -3359,6 +3388,7 @@ pub fn run_early_headless_cli_if_needed() -> Option<i32> {
             return Some(code);
         }
         if raw_args.iter().any(|a| a == "--loginwindow-agent") {
+            kuku_remote::win_enc::configure_gpu_encoder_crash_guard_dir(&resolve_remote_data_dir());
             win_service::run_headless_loginwindow_agent();
             return Some(0);
         }

@@ -128,6 +128,14 @@ impl ui_port::UiPort for TauriUiPort {
     }
 
     fn request_exit(&self, code: i32) {
+        #[cfg(target_os = "ios")]
+        {
+            tracing::warn!(
+                code,
+                "[ios] blocking AppHandle::exit() to avoid tao iOS AppState None transition panic (BUG-CR-11)"
+            );
+        }
+        #[cfg(not(target_os = "ios"))]
         self.app.exit(code);
     }
 
@@ -4477,6 +4485,13 @@ fn run_gui_app() {
                     }
                 }
             }
+        }
+        #[cfg(target_os = "ios")]
+        if let tauri::RunEvent::ExitRequested { api, .. } = &event {
+            // Work around upstream tao iOS bug (`app_state.rs` `events_cleared_transition`
+            // drops `waiting_event_handler` without calling `set_state` on `ControlFlow::ExitWithCode`,
+            // leaving `AppState.app_state == None` and panicking at line 181 on the next RunLoop wakeup).
+            api.prevent_exit();
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {

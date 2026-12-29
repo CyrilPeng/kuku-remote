@@ -43,9 +43,13 @@ use kuku_remote::udp_fast::{
     MAX_VIDEO_FRAGS_PER_FRAME, fragment_and_seal_video_frame_with_fec_capped,
 };
 use kuku_remote::win_enc::{
-    AdapterFingerprint, HostVideoEncoderPreference, VENDOR_ID_AMD, VENDOR_ID_INTEL,
-    VENDOR_ID_NVIDIA, WIN_NVENC_DEMOTION_COOLDOWN, WinAdapterCandidate, WinNvencDemotions,
-    select_win_nvenc_adapter_order,
+    AdapterFingerprint, GpuDriverFingerprint, GpuEncoderBreakerState, HostVideoEncoderPreference,
+    NVENC_BREAKER_FILE, NVENC_INFLIGHT_FILE, NvencInflightGuard, NvencInflightSentinel,
+    NvencProbeExitDecision, VENDOR_ID_AMD, VENDOR_ID_INTEL, VENDOR_ID_NVIDIA,
+    WIN_NVENC_DEMOTION_COOLDOWN, WinAdapterCandidate, WinNvencDemotions,
+    classify_nvenc_probe_exit, is_nvenc_breaker_tripped_in_dir, is_nvenc_session_fatal_error,
+    scan_crash_guard_dir_for_gpu_crashes, select_win_nvenc_adapter_order,
+    should_apply_live_nvenc_reconfig, trip_nvenc_breaker_in_dir,
 };
 
 #[test]
@@ -646,4 +650,247 @@ fn fb_94ee07d0_large_idr_ooo_grace_tlp_and_drought_pli_throttle() {
         (3..=5).contains(&emitted),
         "fb_94ee07d0 regression: 10s of 330ms drought ticks on udp:// must emit 3..=5 throttled PLIs (not 30!), got {emitted}"
     );
+}
+
+#[test]
+fn bug_cr_04_05_06_persistent_nvenc_crash_breaker_inflight_scan_and_driver_update_recovery() {
+    let base = std::env::temp_dir().join(format!(
+        "kuku-nvenc-breaker-test-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let crash_dir = base.join("crash_guard");
+    std::fs::create_dir_all(&crash_dir).expect("create crash_guard dir");
+
+    let drv_v1 = GpuDriverFingerprint::new("nvEncodeAPI64.dll", 1_234_567, 1_700_000_000);
+    let drv_v2 = GpuDriverFingerprint::new("nvEncodeAPI64.dll", 1_299_999, 1_800_000_000);
+    let adapter_a = "10de:2704:12345678#0";
+    let adapter_b = "10de:1bb3:11d810de#0";
+
+    // 1. Arm / disarm RAII sentinel lifecycle (clean path leaves no file and does not trip).
+    {
+        let guard =
+            NvencInflightGuard::arm_in_dir(&crash_dir, &drv_v1, Some(adapter_a), "first_frame");
+        assert!(crash_dir.join(NVENC_INFLIGHT_FILE).exists());
+        guard.disarm();
+        assert!(!crash_dir.join(NVENC_INFLIGHT_FILE).exists());
+    }
+    {
+        let _drop_guard =
+            NvencInflightGuard::arm_in_dir(&crash_dir, &drv_v1, Some(adapter_a), "init");
+        assert!(crash_dir.join(NVENC_INFLIGHT_FILE).exists());
+    }
+    assert!(!crash_dir.join(NVENC_INFLIGHT_FILE).exists());
+    assert!(!is_nvenc_breaker_tripped_in_dir(
+        &crash_dir,
+        &drv_v1,
+        Some(adapter_a)
+    ));
+
+    // 2. Live-PID inflight sentinel must NOT trip the breaker.
+    let live_sentinel = NvencInflightSentinel {
+        pid: 42424,
+        dll_name: drv_v1.dll_name.clone(),
+        file_size_bytes: drv_v1.file_size_bytes,
+        mtime_secs: drv_v1.mtime_secs,
+        adapter_key: adapter_a.to_owned(),
+        stage: "init_and_first_frame".to_owned(),
+        armed_at_ms: 1_700_000_100_000,
+    };
+    std::fs::write(
+        crash_dir.join(NVENC_INFLIGHT_FILE),
+        serde_json::to_vec(&live_sentinel).unwrap(),
+    )
+    .unwrap();
+    let live_scan = scan_crash_guard_dir_for_gpu_crashes(
+        &crash_dir,
+        99999,
+        |pid| pid == 42424,
+        Some(&drv_v1),
+    );
+    assert!(!live_scan.nvenc_tripped);
+    assert!(!live_scan.orphaned_inflight);
+    assert!(crash_dir.join(NVENC_INFLIGHT_FILE).exists());
+
+    // 3. Dead-PID orphaned inflight sentinel trips breaker for drv_v1 & removes sentinel.
+    let dead_scan =
+        scan_crash_guard_dir_for_gpu_crashes(&crash_dir, 99999, |_| false, Some(&drv_v1));
+    assert!(dead_scan.nvenc_tripped);
+    assert!(dead_scan.orphaned_inflight);
+    assert!(!crash_dir.join(NVENC_INFLIGHT_FILE).exists());
+    assert!(crash_dir.join(NVENC_BREAKER_FILE).exists());
+    assert!(is_nvenc_breaker_tripped_in_dir(
+        &crash_dir,
+        &drv_v1,
+        Some(adapter_a)
+    ));
+    // Adapter-scoped trip does not block a different adapter unless wildcard "*" is tripped.
+    assert!(!is_nvenc_breaker_tripped_in_dir(
+        &crash_dir,
+        &drv_v1,
+        Some(adapter_b)
+    ));
+
+    // 4. Driver update (size/mtime changed) auto-invalidates old breaker entry!
+    assert!(!is_nvenc_breaker_tripped_in_dir(
+        &crash_dir,
+        &drv_v2,
+        Some(adapter_a)
+    ));
+    assert!(
+        GpuEncoderBreakerState::load_from_dir(&crash_dir)
+            .entries
+            .is_empty(),
+        "driver update must auto-prune stale tripped entries from nvenc_breaker.json"
+    );
+
+    // 5. Crash logs in crash_guard/ referencing nvEncodeAPI64.dll (case-insensitive),
+    //    amdh264enc64.dll (BUG-CR-05), and IntelControlLib.dll (BUG-CR-06).
+    std::fs::write(
+        crash_dir.join("pending_nv01.json"),
+        serde_json::json!({
+            "report_id": "nv01",
+            "signal_or_code": "0xC0000005",
+            "error_summary": "Access violation at NvEncodeAPI64.DLL+0x2C8FA",
+            "occurred_at_ms": 1_700_005_000_000u64
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        crash_dir.join("signal_777.txt"),
+        "SEH 0xC0000005 module=amdh264enc64.dll+0x1234",
+    )
+    .unwrap();
+    std::fs::write(
+        crash_dir.join("veh_888.txt"),
+        "VEH fault inside IntelControlLib.dll+0x9999",
+    )
+    .unwrap();
+
+    let scan_v1 = scan_crash_guard_dir_for_gpu_crashes(&crash_dir, 99999, |_| false, Some(&drv_v1));
+    assert!(scan_v1.nvenc_tripped);
+    assert!(scan_v1.amd_mft_detected);
+    assert!(scan_v1.intel_qsv_detected);
+    // Wildcard driver-wide SEH trip blocks all adapters on drv_v1.
+    assert!(is_nvenc_breaker_tripped_in_dir(
+        &crash_dir,
+        &drv_v1,
+        Some(adapter_a)
+    ));
+    assert!(is_nvenc_breaker_tripped_in_dir(
+        &crash_dir,
+        &drv_v1,
+        Some(adapter_b)
+    ));
+    assert!(is_nvenc_breaker_tripped_in_dir(&crash_dir, &drv_v1, None));
+
+    // 6. Updating NVIDIA driver to drv_v2 (mtime 1_800_000_000 > pending_nv01 occurred_at 1_700_005_000)
+    //    must NOT be re-tripped by the pre-upgrade crash log!
+    let scan_v2 = scan_crash_guard_dir_for_gpu_crashes(&crash_dir, 99999, |_| false, Some(&drv_v2));
+    assert!(
+        !scan_v2.nvenc_tripped,
+        "pre-upgrade nvEncodeAPI64.dll crash record must not re-trip updated driver drv_v2"
+    );
+    assert!(!is_nvenc_breaker_tripped_in_dir(&crash_dir, &drv_v2, None));
+
+    // 7. Direct trip via probe crash persists exit_code 0xC0000005.
+    trip_nvenc_breaker_in_dir(
+        &crash_dir,
+        &drv_v2,
+        None,
+        Some(0xC000_0005),
+        "probe access violation",
+    );
+    assert!(is_nvenc_breaker_tripped_in_dir(&crash_dir, &drv_v2, None));
+    let persisted = GpuEncoderBreakerState::load_from_dir(&crash_dir);
+    assert_eq!(persisted.entries.len(), 1);
+    assert_eq!(persisted.entries[0].exit_code, Some(0xC000_0005));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn bug_cr_04_probe_exit_classifier_frame0_reconfig_guard_and_zc_fatal_detection() {
+    // 1. Out-of-process --probe-nvenc exit classification.
+    let ok_json = r#"{"ok":true,"h264":true,"hevc":true,"av1":false}"#;
+    assert_eq!(
+        classify_nvenc_probe_exit(Some(0), ok_json, false),
+        NvencProbeExitDecision::Supported(vec![
+            VideoFrameCodec::HevcAnnexB,
+            VideoFrameCodec::H264AnnexB
+        ])
+    );
+
+    let unavail_json = r#"{"ok":false,"h264":false,"hevc":false,"av1":false,"error":"dll_unavailable"}"#;
+    assert!(matches!(
+        classify_nvenc_probe_exit(Some(0), unavail_json, false),
+        NvencProbeExitDecision::CleanUnavailable(_)
+    ));
+
+    // 0xC0000005 (STATUS_ACCESS_VIOLATION as i32 = -1073741819) MUST trip the crash breaker!
+    let av_code = 0xC000_0005u32 as i32;
+    assert!(matches!(
+        classify_nvenc_probe_exit(Some(av_code), "", false),
+        NvencProbeExitDecision::CrashTrip {
+            exit_code: Some(0xC000_0005),
+            ..
+        }
+    ));
+    // Even under a test harness binary, an NTSTATUS SEH crash (>= 0x80000000) still classifies as CrashTrip.
+    assert!(matches!(
+        classify_nvenc_probe_exit(Some(av_code), "", true),
+        NvencProbeExitDecision::CrashTrip {
+            exit_code: Some(0xC000_0005),
+            ..
+        }
+    ));
+    // Test harness binary exiting 1/2 because it doesn't recognize --probe-nvenc must NOT trip.
+    assert_eq!(
+        classify_nvenc_probe_exit(Some(2), "error: Unrecognized option: 'probe-nvenc'", true),
+        NvencProbeExitDecision::IgnoreTestHarness
+    );
+    assert!(matches!(
+        classify_nvenc_probe_exit(None, "", false),
+        NvencProbeExitDecision::CrashTrip {
+            exit_code: None,
+            ..
+        }
+    ));
+
+    // 2. Frame-0 premature nvEncReconfigureEncoder suppression & poisoned-encoder guard.
+    assert!(!should_apply_live_nvenc_reconfig(false, true, 5, false));
+    assert!(
+        !should_apply_live_nvenc_reconfig(true, false, 0, false),
+        "BUG-CR-04 regression: must never call nvEncReconfigureEncoder on Frame 0"
+    );
+    assert!(
+        !should_apply_live_nvenc_reconfig(true, true, 0, false),
+        "BUG-CR-04 regression: must never call nvEncReconfigureEncoder when frame_idx == 0"
+    );
+    assert!(
+        !should_apply_live_nvenc_reconfig(true, false, 1, false),
+        "BUG-CR-04 regression: must not reconfigure before first frame is emitted"
+    );
+    assert!(
+        !should_apply_live_nvenc_reconfig(true, true, 5, true),
+        "BUG-CR-04 regression: must never reconfigure a poisoned NVENC encoder"
+    );
+    assert!(should_apply_live_nvenc_reconfig(true, true, 1, false));
+
+    // 3. Zero-copy error classification: CSC-only errors stay non-fatal, NVENC/TDR errors recover.
+    assert!(!is_nvenc_session_fatal_error(
+        "src_tex belongs to a different ID3D11Device"
+    ));
+    assert!(!is_nvenc_session_fatal_error(
+        "VideoProcessorBlt(BGRA->NV12) failed: E_FAIL"
+    ));
+    assert!(is_nvenc_session_fatal_error(
+        "D3D11 device removed (TDR) on adapter \"NVIDIA GeForce RTX 4080\""
+    ));
+    assert!(is_nvenc_session_fatal_error(
+        "NVENC encoder session is poisoned or has no active slots"
+    ));
+    assert!(is_nvenc_session_fatal_error(
+        "nvEncEncodePicture(DIRECTX H264AnnexB) failed: NV_ENC_ERR_GENERIC (20)"
+    ));
 }

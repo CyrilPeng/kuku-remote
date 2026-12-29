@@ -2089,6 +2089,7 @@ struct WinDxgiDuplicator {
     output: windows::Win32::Graphics::Dxgi::IDXGIOutput,
     factory: windows::Win32::Graphics::Dxgi::IDXGIFactory1,
     uses_shared_device: bool,
+    shared_device_lock: Option<std::sync::Arc<std::sync::Mutex<()>>>,
     staging_w: u32,
     staging_h: u32,
     staging_fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
@@ -2345,6 +2346,10 @@ impl Drop for WinDxgiDuplicator {
     fn drop(&mut self) {
         self.staging = None;
         self.staging_mirror_rgba.clear();
+        let _d3d_guard = self
+            .shared_device_lock
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         unsafe {
             if !self.uses_shared_device {
                 self.context.ClearState();
@@ -2481,12 +2486,21 @@ impl WinDxgiDuplicator {
                 .map(|d| d.ColorSpace.0)
                 .unwrap_or(-1);
 
+            type SharedD3d11OpLock = std::sync::Arc<std::sync::Mutex<()>>;
+            type DupInitResult = (
+                ID3D11Device,
+                ID3D11DeviceContext,
+                IDXGIOutputDuplication,
+                bool,
+                Option<SharedD3d11OpLock>,
+            );
             let try_dup_with = |opt_adapter: Option<&IDXGIAdapter>,
                                 driver_type: D3D_DRIVER_TYPE|
-             -> Option<(ID3D11Device, ID3D11DeviceContext, IDXGIOutputDuplication, bool)> {
+             -> Option<DupInitResult> {
                 let mut device_opt: Option<ID3D11Device> = None;
                 let mut context_opt: Option<ID3D11DeviceContext> = None;
                 let mut uses_shared_device = false;
+                let mut shared_device_lock: Option<std::sync::Arc<std::sync::Mutex<()>>> = None;
                 if driver_type == D3D_DRIVER_TYPE_UNKNOWN
                     && dxgi_can_handoff_texture(hdr_params.is_hdr, output_rotation)
                     && let Some(ad) = opt_adapter
@@ -2494,16 +2508,18 @@ impl WinDxgiDuplicator {
                 {
                     let luid = ((ad_desc.AdapterLuid.HighPart as u32 as u64) << 32)
                         | u64::from(ad_desc.AdapterLuid.LowPart);
-                    if let Ok((sdev, sctx)) =
-                        kuku_remote::win_enc::acquire_shared_d3d11_device_for_luid(luid)
+                    if let Ok((sdev, sctx, slock)) =
+                        kuku_remote::win_enc::acquire_shared_d3d11_device_with_lock_for_luid(luid)
                     {
                         device_opt = Some(sdev);
                         context_opt = Some(sctx);
                         uses_shared_device = true;
+                        shared_device_lock = Some(slock);
                     }
                 }
                 if device_opt.is_none() || context_opt.is_none() {
                     uses_shared_device = false;
+                    shared_device_lock = None;
                     D3D11CreateDevice(
                         opt_adapter,
                         driver_type,
@@ -2539,7 +2555,13 @@ impl WinDxgiDuplicator {
                     .ok()
                     .and_then(|out5| out5.DuplicateOutput1(&device, 0, &dup_formats).ok())
                     .or_else(|| output1.DuplicateOutput(&device).ok())?;
-                Some((device, context, duplication, uses_shared_device))
+                Some((
+                    device,
+                    context,
+                    duplication,
+                    uses_shared_device,
+                    shared_device_lock,
+                ))
             };
 
             let mut active_adapter_name = ad_desc_opt
@@ -2618,7 +2640,8 @@ impl WinDxgiDuplicator {
                     dup_triple = try_dup_with(Some(&adapter_base), D3D_DRIVER_TYPE_UNKNOWN);
                 }
             }
-            let (device, context, duplication, uses_shared_device) = dup_triple?;
+            let (device, context, duplication, uses_shared_device, shared_device_lock) =
+                dup_triple?;
             let dupl_desc = duplication.GetDesc();
             let rotation = if dupl_desc.Rotation.0 != 0 {
                 dupl_desc.Rotation.0
@@ -2640,6 +2663,7 @@ impl WinDxgiDuplicator {
                 is_warp_adapter: used_warp_fallback,
                 factory,
                 uses_shared_device,
+                shared_device_lock,
                 output,
                 device,
                 context,
@@ -3072,8 +3096,14 @@ impl WinDxgiDuplicator {
                         None
                     };
                     self.last_gpu_move_delta = gpu_move_delta;
-                    self.context.CopyResource(shared_tex.texture(), &src_tex);
-                    self.context.Flush();
+                    {
+                        let _d3d_guard = self
+                            .shared_device_lock
+                            .as_ref()
+                            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                        self.context.CopyResource(shared_tex.texture(), &src_tex);
+                        self.context.Flush();
+                    }
                     self.staging_w = desc.Width;
                     self.staging_h = desc.Height;
                     self.last_fmt_raw = desc.Format.0;
@@ -3172,20 +3202,26 @@ impl WinDxgiDuplicator {
                     (None, None)
                 };
                 self.last_gpu_move_delta = gpu_move_delta;
-                if let Some(dbox) = partial_box {
-                    self.context.CopySubresourceRegion(
-                        staging,
-                        0,
-                        dbox.left,
-                        dbox.top,
-                        0,
-                        &src_tex,
-                        0,
-                        Some(&dbox as *const _),
-                    );
-                } else {
-                    self.context.CopyResource(staging, &src_tex);
-                    self.staging_seeded = true;
+                {
+                    let _d3d_guard = self
+                        .shared_device_lock
+                        .as_ref()
+                        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                    if let Some(dbox) = partial_box {
+                        self.context.CopySubresourceRegion(
+                            staging,
+                            0,
+                            dbox.left,
+                            dbox.top,
+                            0,
+                            &src_tex,
+                            0,
+                            Some(&dbox as *const _),
+                        );
+                    } else {
+                        self.context.CopyResource(staging, &src_tex);
+                        self.staging_seeded = true;
+                    }
                 }
                 drop(src_tex);
                 Some((w, h, desc.Format, partial_box))
@@ -3202,6 +3238,10 @@ impl WinDxgiDuplicator {
                     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
                 };
                 let staging = self.staging.as_ref()?;
+                let _d3d_guard = self
+                    .shared_device_lock
+                    .as_ref()
+                    .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context
                     .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
@@ -3372,6 +3412,7 @@ struct WinWgcCapturer {
     context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
     uses_shared_device: bool,
+    shared_device_lock: Option<std::sync::Arc<std::sync::Mutex<()>>>,
     frame_arrived_token: i64,
     pool_w: i32,
     pool_h: i32,
@@ -3404,6 +3445,10 @@ impl Drop for WinWgcCapturer {
         let _ = self.frame_pool.Close();
         let _ = self.d3d_winrt_dev.Close();
         self.staging = None;
+        let _d3d_guard = self
+            .shared_device_lock
+            .as_ref()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         unsafe {
             if !self.uses_shared_device {
                 self.context.ClearState();
@@ -3446,16 +3491,19 @@ impl WinWgcCapturer {
             let mut device_opt: Option<ID3D11Device> = None;
             let mut context_opt: Option<ID3D11DeviceContext> = None;
             let mut uses_shared_device = false;
+            let mut shared_device_lock: Option<std::sync::Arc<std::sync::Mutex<()>>> = None;
             if let Some(nv_luid) = kuku_remote::win_enc::preferred_nvenc_adapter_luid()
-                && let Ok((sdev, sctx)) =
-                    kuku_remote::win_enc::acquire_shared_d3d11_device_for_luid(nv_luid)
+                && let Ok((sdev, sctx, slock)) =
+                    kuku_remote::win_enc::acquire_shared_d3d11_device_with_lock_for_luid(nv_luid)
             {
                 device_opt = Some(sdev);
                 context_opt = Some(sctx);
                 uses_shared_device = true;
+                shared_device_lock = Some(slock);
             }
             if device_opt.is_none() || context_opt.is_none() {
                 uses_shared_device = false;
+                shared_device_lock = None;
                 D3D11CreateDevice(
                     None,
                     D3D_DRIVER_TYPE_HARDWARE,
@@ -3558,6 +3606,7 @@ impl WinWgcCapturer {
                 device,
                 context,
                 uses_shared_device,
+                shared_device_lock,
                 d3d_winrt_dev,
                 frame_pool,
                 session,
@@ -3804,8 +3853,14 @@ impl WinWgcCapturer {
                                 desc.Height,
                             )
                             .ok()?;
-                        self.context.CopyResource(shared_tex.texture(), &src_tex);
-                        self.context.Flush();
+                        {
+                            let _d3d_guard = self
+                                .shared_device_lock
+                                .as_ref()
+                                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                            self.context.CopyResource(shared_tex.texture(), &src_tex);
+                            self.context.Flush();
+                        }
                         Some((desc.Width, desc.Height, shared_tex))
                     })();
                     let _ = surface.Close();
@@ -3876,6 +3931,10 @@ impl WinWgcCapturer {
                         self.staging_fmt = desc.Format;
                     }
                     let staging = self.staging.as_ref()?;
+                    let _d3d_guard = self
+                        .shared_device_lock
+                        .as_ref()
+                        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
                     self.context.CopyResource(staging, &src_tex);
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                     self.context

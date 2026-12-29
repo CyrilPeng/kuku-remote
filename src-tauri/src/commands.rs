@@ -12202,35 +12202,40 @@ pub fn set_mobile_system_bar_theme(light: bool, app: AppHandle) -> Result<(), St
 }
 
 #[tauri::command]
-pub fn check_mobile_biometric(app: AppHandle) -> bool {
+pub async fn check_mobile_biometric(app: AppHandle) -> bool {
     #[cfg(target_os = "android")]
     {
-        use tauri::Manager;
-        #[cfg(feature = "role-agent")]
-        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
-            && let Ok(res) =
-                handle
-                    .0
-                    .run_mobile_plugin::<serde_json::Value>("checkBiometric", serde_json::json!({}))
+        tauri::async_runtime::spawn_blocking(move || {
+            use tauri::Manager;
+            let _ = &app;
+            #[cfg(feature = "role-agent")]
+            if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
+                && let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
+                    "checkBiometric",
+                    serde_json::json!({}),
+                )
             {
                 return res
                     .get("available")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
             }
-        #[cfg(feature = "role-controller")]
-        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>()
-            && let Ok(res) =
-                handle
-                    .0
-                    .run_mobile_plugin::<serde_json::Value>("checkBiometric", serde_json::json!({}))
+            #[cfg(feature = "role-controller")]
+            if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>()
+                && let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
+                    "checkBiometric",
+                    serde_json::json!({}),
+                )
             {
                 return res
                     .get("available")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
             }
-        false
+            false
+        })
+        .await
+        .unwrap_or(false)
     }
     #[cfg(target_os = "ios")]
     {
@@ -12238,7 +12243,9 @@ pub fn check_mobile_biometric(app: AppHandle) -> bool {
         unsafe extern "C" {
             fn kuku_ios_biometric_available() -> i32;
         }
-        unsafe { kuku_ios_biometric_available() != 0 }
+        tauri::async_runtime::spawn_blocking(|| unsafe { kuku_ios_biometric_available() != 0 })
+            .await
+            .unwrap_or(false)
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -12886,10 +12893,14 @@ unsafe extern "C" {
 
 #[cfg(target_os = "ios")]
 extern "C" fn on_ios_pip_state_changed(active: i32) {
-    if let Some(app) = IOS_PIP_APP_HANDLE.get() {
-        let flag = active != 0;
-        let _ = app.emit("kuku-system-pip", serde_json::json!({ "active": flag }));
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(app) = IOS_PIP_APP_HANDLE.get().cloned() {
+            let flag = active != 0;
+            tauri::async_runtime::spawn(async move {
+                let _ = app.emit("kuku-system-pip", serde_json::json!({ "active": flag }));
+            });
+        }
+    }));
 }
 
 #[cfg(target_os = "ios")]
@@ -14519,8 +14530,11 @@ pub fn dismiss_pending_crash_report(
     }
     if crate::is_crash_dialog_mode() {
         crate::desktop_tray::mark_quitting();
+        #[cfg(not(target_os = "ios"))]
         app.exit(0);
     }
+    #[cfg(target_os = "ios")]
+    let _ = app;
     Ok(())
 }
 
@@ -15611,6 +15625,10 @@ mod ipc_stack_budget_tests {
             (
                 "submit_pending_connect_auth",
                 ret_sz_6::<_, _, _, _, _, St, _>(submit_pending_connect_auth),
+            ),
+            (
+                "check_mobile_biometric",
+                ret_sz_1::<AppHandle, _>(check_mobile_biometric),
             ),
             (
                 "set_remote_cursor_capture",

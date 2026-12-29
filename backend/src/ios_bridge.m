@@ -2006,13 +2006,20 @@ char *kuku_ios_decode_qr_rgba(const uint8_t *rgba, uint32_t width, uint32_t heig
 // MARK: - FaceID / TouchID Biometrics (Strictly Main-Thread Initiated, Deadlock-Free)
 
 int kuku_ios_biometric_available(void) {
-    __block int avail = 0;
-    (void)kuku_run_on_main_bounded(1500, ^{
-        LAContext *ctx = [[LAContext alloc] init];
-        NSError *err = nil;
-        avail = [ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&err] ? 1 : 0;
-        [ctx invalidate];
-    });
+    // `LAContext::canEvaluatePolicy:error:` is thread-safe and performs a synchronous
+    // LocalAuthentication XPC query to `coreauthd`. Run it directly on the caller's
+    // `spawn_blocking` worker thread (never bouncing onto or blocking `tao`'s main thread).
+    int avail = 0;
+    @autoreleasepool {
+        @try {
+            LAContext *ctx = [[LAContext alloc] init];
+            NSError *err = nil;
+            avail = [ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&err] ? 1 : 0;
+            [ctx invalidate];
+        } @catch (NSException * __unused ex) {
+            avail = 0;
+        }
+    }
     return avail;
 }
 
@@ -3409,6 +3416,8 @@ static void kuku_ios_install_vc_swizzle_on_main(UIViewController *rootVC) {
     // Sync `--kuku-safe-{top,right,bottom,left}` whenever physical device rotation or Dynamic
     // Island safe-area insets change (not only on button-triggered rotation), fixing iOS 16
     // WKWebView stale `env(safe-area-inset-left)` left-edge occlusion (#127).
+    // Defer via `kuku_run_on_main_async` so `evaluateJavaScript:` NEVER runs synchronously inside
+    // UIKit's safe-area / CoreAnimation layout pass (BUG-CR-11).
     SEL selSafeArea = @selector(viewSafeAreaInsetsDidChange);
     __block IMP origSafeArea = NULL;
     IMP newSafeAreaImp = imp_implementationWithBlock(^void(id selfObj) {
@@ -3416,7 +3425,9 @@ static void kuku_ios_install_vc_swizzle_on_main(UIViewController *rootVC) {
             ((kuku_vc_void_imp_t)(void *)origSafeArea)(selfObj, selSafeArea);
         }
         if (kuku_ios_is_target_root_vc(selfObj)) {
-            kuku_ios_sync_safe_area_css_vars_on_main(kuku_ios_find_active_wkwebview_on_main());
+            kuku_run_on_main_async(^{
+                kuku_ios_sync_safe_area_css_vars_on_main(kuku_ios_find_active_wkwebview_on_main());
+            });
         }
     });
     kuku_ios_swizzle_vc_method(vcClass, selSafeArea, newSafeAreaImp, &origSafeArea);
@@ -3433,8 +3444,10 @@ static void kuku_ios_install_vc_swizzle_on_main(UIViewController *rootVC) {
             if (kuku_ios_is_target_root_vc(selfObj)) {
                 if (coordinator) {
                     [coordinator animateAlongsideTransition:nil completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
-                        kuku_ios_sync_safe_area_css_vars_on_main(kuku_ios_find_active_wkwebview_on_main());
-                        kuku_ios_eval_js_on_main(@"window.dispatchEvent(new Event('resize'));");
+                        kuku_run_on_main_async(^{
+                            kuku_ios_sync_safe_area_css_vars_on_main(kuku_ios_find_active_wkwebview_on_main());
+                            kuku_ios_eval_js_on_main(@"window.dispatchEvent(new Event('resize'));");
+                        });
                     }];
                 } else {
                     dispatch_after(
@@ -4098,8 +4111,9 @@ static BOOL kuku_ios_configure_webview_full_bleed_on_main(void) {
             webView.frame = superview.bounds;
         }
     }
+    // Mark layout dirty without forcing synchronous `layoutSubviews` ->
+    // `TaoUIView` -> `app_state::handle_nonuser_event(Resized)` re-entry (BUG-CR-11).
     [webView setNeedsLayout];
-    [webView layoutIfNeeded];
     if (scrollView && (scrollView.contentOffset.y != 0.0 || scrollView.contentOffset.x != 0.0)) {
         [scrollView setContentOffset:CGPointZero animated:NO];
     }

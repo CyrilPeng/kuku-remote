@@ -2,6 +2,16 @@
 
 All notable bug fixes, enhancements, and release notes are documented in this file.
 
+## [v0.1.9.057] - 2026-12-30
+
+> **Fix Windows NVENC connect crash (0xC0000005) and iOS tao AppState panic** · 根治 Windows NVENC 连接闪退与 iOS tao 状态机崩溃
+
+### 🐛 Bug Fixes
+- **`crash-resilience`**: Added isolated out-of-process Windows NVENC probe (--probe-nvenc) and driver-fingerprint persistent crash circuit breaker (auto-fallback to MFT/CPU with zero host crashes and auto-recovery on driver update), fixed shared D3D11 synchronization, TDR pre-checks, Frame-0 reconfigure and dynamic resize state machine; blocked iOS ExitRequested/exit calls to work around upstream tao AppState bug, eliminated synchronous UIKit/PiP/biometric re-entrancy, and preserved the first panic record in crash guard.
+
+### 📋 中文更新说明
+- **[修复 · `crash-resilience`]** Windows 端新增子进程 NVENC 隔离预检（--probe-nvenc）与基于驱动 DLL 指纹的持久化熔断器（故障驱动零主进程闪退自动降级 MFT/CPU，升级驱动后自动恢复），并修复 D3D11 共享上下文并发锁、TDR 前置检查、第 0 帧误重配及动态分辨率重建；iOS 端拦截 RunEvent::ExitRequested 与退出调用避开上游 tao 状态机缺陷，清除安全区/布局/PiP/生物识别同步重入并在崩溃守卫中保留首个 panic 现场。
+
 ## [v0.1.9.056] - 2026-12-30
 
 > **Support headless file transfer & plugin silent sync without desktop session (PR #129), and fix iOS 16.4 H.264 Decoder failure & mobile UI regressions (#127)** · 支持免连桌面直接传文件与插件静默直连同步（PR #129）、修复 iOS 16.4 H.264 解码崩溃与横竖屏 UI 异常（#127）

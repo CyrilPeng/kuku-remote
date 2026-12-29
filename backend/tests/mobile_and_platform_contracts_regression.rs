@@ -108,12 +108,126 @@ fn bug_d11_03_android_webview_enables_third_party_cookies_for_turnstile() {
 
 #[test]
 fn bug_cr_11_ios_bridge_uses_async_main_dispatch_without_reentrant_runloop() {
-    let bridge = fs::read_to_string(repo_root().join("kuku-remote/backend/src/ios_bridge.m"))
+    let root = repo_root();
+    let bridge = fs::read_to_string(root.join("kuku-remote/backend/src/ios_bridge.m"))
         .expect("read ios_bridge.m");
 
     assert!(
         bridge.contains("dispatch_async(dispatch_get_main_queue()"),
         "BUG-CR-11 regression: ios_bridge.m should schedule UI updates asynchronously via dispatch_async(dispatch_get_main_queue(), ...)"
+    );
+
+    // 1. `viewSafeAreaInsetsDidChange` swizzle must defer `kuku_ios_sync_safe_area_css_vars_on_main`
+    //    via `kuku_run_on_main_async` so `evaluateJavaScript:` never runs synchronously inside
+    //    UIKit's safe-area / CoreAnimation layout pass.
+    let safe_area_start = bridge
+        .find("SEL selSafeArea = @selector(viewSafeAreaInsetsDidChange);")
+        .expect("viewSafeAreaInsetsDidChange swizzle");
+    let transition_start = bridge
+        .find("SEL selTransition = @selector(viewWillTransitionToSize:withTransitionCoordinator:);")
+        .expect("viewWillTransitionToSize swizzle");
+    let safe_area_block = &bridge[safe_area_start..transition_start];
+    assert!(
+        safe_area_block.contains("kuku_run_on_main_async(")
+            && safe_area_block.contains("kuku_ios_sync_safe_area_css_vars_on_main("),
+        "BUG-CR-11 regression: viewSafeAreaInsetsDidChange swizzle must defer safe-area CSS sync via kuku_run_on_main_async"
+    );
+
+    // 2. `kuku_ios_configure_webview_full_bleed_on_main` must keep `[webView setNeedsLayout];`
+    //    and MUST NOT force synchronous `[webView layoutIfNeeded];`.
+    let full_bleed_start = bridge
+        .find("static BOOL kuku_ios_configure_webview_full_bleed_on_main(void) {")
+        .expect("kuku_ios_configure_webview_full_bleed_on_main");
+    let sync_start = bridge
+        .find("static void kuku_ios_schedule_webview_viewport_sync_on_main(BOOL dispatchResizeJs) {")
+        .expect("kuku_ios_schedule_webview_viewport_sync_on_main");
+    let full_bleed_body = &bridge[full_bleed_start..sync_start];
+    assert!(
+        full_bleed_body.contains("[webView setNeedsLayout];")
+            && !full_bleed_body.contains("[webView layoutIfNeeded]"),
+        "BUG-CR-11 regression: kuku_ios_configure_webview_full_bleed_on_main must not call synchronous [webView layoutIfNeeded]"
+    );
+
+    // 3. `kuku_ios_biometric_available` must execute `LAContext::canEvaluatePolicy:` directly
+    //    off-main-thread without `kuku_run_on_main_bounded`.
+    let bio_start = bridge
+        .find("int kuku_ios_biometric_available(void) {")
+        .expect("kuku_ios_biometric_available");
+    let bio_end = bridge
+        .find("int kuku_ios_authenticate_biometric(")
+        .expect("kuku_ios_authenticate_biometric");
+    let bio_body = &bridge[bio_start..bio_end];
+    assert!(
+        !bio_body.contains("kuku_run_on_main_bounded")
+            && bio_body.contains("@autoreleasepool")
+            && bio_body.contains("@try")
+            && bio_body.contains("@catch"),
+        "BUG-CR-11 regression: kuku_ios_biometric_available must run off-main-thread with @autoreleasepool/@try/@catch"
+    );
+
+    // 4. `src-tauri/src/lib.rs` must prevent `ControlFlow::ExitWithCode` on iOS both in
+    //    `RunEvent::ExitRequested` (`api.prevent_exit()`) and `TauriUiPort::request_exit`.
+    let lib_rs = fs::read_to_string(root.join("kuku-remote/src-tauri/src/lib.rs"))
+        .expect("read src-tauri/src/lib.rs");
+    let req_exit_start = lib_rs
+        .find("fn request_exit(&self, code: i32) {")
+        .expect("TauriUiPort::request_exit");
+    let req_exit_end = lib_rs[req_exit_start..]
+        .find("fn mark_quitting(&self)")
+        .map(|off| req_exit_start + off)
+        .expect("mark_quitting after request_exit");
+    let req_exit_body = &lib_rs[req_exit_start..req_exit_end];
+    assert!(
+        req_exit_body.contains(r#"#[cfg(target_os = "ios")]"#)
+            && req_exit_body.contains(r#"#[cfg(not(target_os = "ios"))]"#),
+        "BUG-CR-11 regression: TauriUiPort::request_exit must block self.app.exit(code) on iOS"
+    );
+
+    let exit_req_marker = lib_rs
+        .find(r#"#[cfg(target_os = "ios")]"#)
+        .expect("ios cfg in lib.rs");
+    let _ = exit_req_marker;
+    let run_tail = lib_rs
+        .find("app.run(|app_handle, event| {")
+        .map(|idx| &lib_rs[idx..])
+        .expect("app.run closure in lib.rs");
+    assert!(
+        run_tail.contains("#[cfg(target_os = \"ios\")]\n        if let tauri::RunEvent::ExitRequested { api, .. } = &event")
+            && run_tail.contains("api.prevent_exit();"),
+        "BUG-CR-11 regression: app.run must intercept RunEvent::ExitRequested with api.prevent_exit() on target_os = \"ios\""
+    );
+
+    // 5. `src-tauri/src/commands.rs`: `on_ios_pip_state_changed` must wrap its body in
+    //    `catch_unwind` and dispatch `app.emit` via `tauri::async_runtime::spawn`, and
+    //    `check_mobile_biometric` must be `async` using `spawn_blocking`.
+    let commands_rs = fs::read_to_string(root.join("kuku-remote/src-tauri/src/commands.rs"))
+        .expect("read src-tauri/src/commands.rs");
+    let pip_cb_start = commands_rs
+        .find("extern \"C\" fn on_ios_pip_state_changed(active: i32) {")
+        .expect("on_ios_pip_state_changed");
+    let pip_cb_end = commands_rs[pip_cb_start..]
+        .find("fn extract_pkt_seq(")
+        .map(|off| pip_cb_start + off)
+        .expect("extract_pkt_seq after on_ios_pip_state_changed");
+    let pip_cb_body = &commands_rs[pip_cb_start..pip_cb_end];
+    assert!(
+        pip_cb_body.contains("std::panic::catch_unwind")
+            && pip_cb_body.contains("tauri::async_runtime::spawn(")
+            && pip_cb_body.contains("app.emit(\"kuku-system-pip\""),
+        "BUG-CR-11 regression: on_ios_pip_state_changed must guard FFI unwind with catch_unwind and dispatch app.emit asynchronously"
+    );
+
+    let bio_cmd_start = commands_rs
+        .find("pub async fn check_mobile_biometric(app: AppHandle) -> bool {")
+        .expect("check_mobile_biometric must be async fn");
+    let bio_cmd_end = commands_rs[bio_cmd_start..]
+        .find("pub async fn authenticate_mobile_biometric(")
+        .map(|off| bio_cmd_start + off)
+        .expect("authenticate_mobile_biometric after check_mobile_biometric");
+    let bio_cmd_body = &commands_rs[bio_cmd_start..bio_cmd_end];
+    assert!(
+        bio_cmd_body.contains("spawn_blocking("),
+        "BUG-CR-11 regression: check_mobile_biometric must run LAContext::canEvaluatePolicy off the iOS main thread via spawn_blocking"
     );
 }
 
