@@ -533,16 +533,25 @@ fn pr_129_headless_file_transfer_and_plugin_transfer_only_contracts() {
             && app_tsx.contains("markHostSessionChannel(view.host_id, \"transfer\")"),
         "PR #129 + plugin transfer regression: App.tsx onConnectDevice(transferOnly) must establish headless transfer-only KRP session without opening desktop stage"
     );
-    let fm_js = fs::read_to_string(
-        root.join("kuku-plugins/plugins/kuku.folder-mapping/ui/app.js"),
+    let catalog_ts = fs::read_to_string(
+        root.join("kuku-remote/src/plugins/officialCatalog.ts"),
     )
-    .expect("read kuku.folder-mapping/ui/app.js");
+    .expect("read officialCatalog.ts");
     assert!(
-        fm_js.contains("ensureTransferHostConnected")
-            && fm_js.contains("devices.listInventory")
-            && fm_js.contains("transferOnly: true"),
-        "PR #129 + plugin transfer regression: kuku.folder-mapping must list connectable inventory devices and auto-connect transferOnly without opening desktop"
+        catalog_ts.contains("id: \"kuku.folder-mapping\"")
+            && catalog_ts.contains("version: \"1.1.1\""),
+        "PR #129 + plugin transfer regression: officialCatalog.ts must bump kuku.folder-mapping to 1.1.1"
     );
+    let fm_js_path = root.join("kuku-plugins/plugins/kuku.folder-mapping/ui/app.js");
+    if root.mono_root.is_some() || fm_js_path.exists() {
+        let fm_js = fs::read_to_string(&fm_js_path).expect("read kuku.folder-mapping/ui/app.js");
+        assert!(
+            fm_js.contains("ensureTransferHostConnected")
+                && fm_js.contains("devices.listInventory")
+                && fm_js.contains("transferOnly: true"),
+            "PR #129 + plugin transfer regression: kuku.folder-mapping must list connectable inventory devices and auto-connect transferOnly without opening desktop"
+        );
+    }
 }
 
 #[test]
