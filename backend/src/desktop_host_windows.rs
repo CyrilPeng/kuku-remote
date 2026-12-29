@@ -7231,6 +7231,7 @@ fn is_excluded_password_change_label(name: &str) -> bool {
 // Only the authenticated desktop worker calls this module. The existing desktop probe
 // cannot distinguish UAC from a locked Windows session.
 mod desktop_unlock {
+    use kuku_remote::server::DesktopUnlockStatus;
     use super::{
         GetForegroundWindow, GetWindowThreadProcessId, bind_fresh_thread_to_active_input_desktop,
         is_excluded_password_change_label, make_unicode_input, query_active_input_desktop_name,
@@ -7285,55 +7286,90 @@ mod desktop_unlock {
         }
     }
 
-    fn logon_foreground(pid: u32) -> bool {
-        let mut foreground_pid = 0;
+    enum LoginSurface {
+        Curtain,
+        Logon(u32),
+    }
+
+    fn login_surface() -> Option<LoginSurface> {
+        let mut pid = 0;
         let mut image = [0u16; 1024];
         let mut system = [0u16; 512];
         let mut len = image.len() as u32;
         unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut foreground_pid);
-            if pid == 0 || pid != foreground_pid {
-                return false;
+            GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+            if pid == 0 {
+                return None;
             }
-            let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-                return false;
-            };
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
             let query = QueryFullProcessImageNameW(
                 process, PROCESS_NAME_WIN32, PWSTR(image.as_mut_ptr()), &mut len,
             );
             let _ = CloseHandle(process);
+            query.ok()?;
             let n = GetSystemDirectoryW(Some(&mut system)) as usize;
-            query.is_ok() && n > 0 && n < system.len()
-                && String::from_utf16_lossy(&image[..len as usize]).eq_ignore_ascii_case(
-                    &format!("{}\\LogonUI.exe", String::from_utf16_lossy(&system[..n])),
-                )
+            if n == 0 || n >= system.len() {
+                return None;
+            }
+            let image = String::from_utf16(&image[..len as usize]).ok()?;
+            let system = String::from_utf16(&system[..n]).ok()?;
+            if image.eq_ignore_ascii_case(&format!(r"{system}\LogonUI.exe")) {
+                return Some(LoginSurface::Logon(pid));
+            }
+            // LockApp can only signal a pending probe, never a valid credential target.
+            let (windows, _) = system.rsplit_once('\\')?;
+            image
+                .eq_ignore_ascii_case(&format!(
+                    r"{windows}\SystemApps\Microsoft.LockApp_cw5n1h2txyewy\LockApp.exe"
+                ))
+                .then_some(LoginSurface::Curtain)
         }
     }
 
-    fn password_box(ui: &IUIAutomation) -> Option<IUIAutomationElement> {
+    enum LoginField {
+        Curtain,
+        Waiting,
+        Ready(IUIAutomationElement),
+    }
+
+    // None is terminal: the desktop, foreground or credential type could not be verified.
+    fn login_field(ui: &IUIAutomation) -> Option<LoginField> {
         if !locked_or_prelogin()
             || !query_active_input_desktop_name()?.eq_ignore_ascii_case("Winlogon")
         {
             return None;
         }
+        let pid = match login_surface()? {
+            LoginSurface::Curtain => return Some(LoginField::Curtain),
+            LoginSurface::Logon(pid) => pid,
+        };
         unsafe {
             let field = ui.GetFocusedElement().ok()?;
-            if !logon_foreground(field.CurrentProcessId().ok()? as u32)
-                || field.CurrentControlType().ok()? != UIA_EditControlTypeId
-                || !field.CurrentIsPassword().ok()?.as_bool()
-                || !field.CurrentHasKeyboardFocus().ok()?.as_bool()
-                || !field.CurrentIsEnabled().ok()?.as_bool()
-                || field.CurrentIsOffscreen().ok()?.as_bool()
+            if field.CurrentProcessId().ok()? as u32 != pid {
+                return None;
+            }
+            if field.CurrentControlType().ok()? != UIA_EditControlTypeId {
+                return Some(LoginField::Waiting);
+            }
+            if !field.CurrentIsPassword().ok()?.as_bool()
+                || is_excluded_password_change_label(&field.CurrentName().ok()?.to_string())
             {
                 return None;
             }
-            // Accept focused LogonUI.exe password-masked credential boxes (Password and Windows
-            // Hello PIN across all locales), failing closed only on password-change fields.
-            let name = field
-                .CurrentName()
-                .map(|b| b.to_string())
-                .unwrap_or_default();
-            (!is_excluded_password_change_label(&name)).then_some(field)
+            if !field.CurrentHasKeyboardFocus().ok()?.as_bool()
+                || !field.CurrentIsEnabled().ok()?.as_bool()
+                || field.CurrentIsOffscreen().ok()?.as_bool()
+            {
+                return Some(LoginField::Waiting);
+            }
+            Some(LoginField::Ready(field))
+        }
+    }
+
+    fn password_box(ui: &IUIAutomation) -> Option<IUIAutomationElement> {
+        match login_field(ui)? {
+            LoginField::Ready(field) => Some(field),
+            _ => None,
         }
     }
 
@@ -7385,7 +7421,7 @@ mod desktop_unlock {
                 is_enabled,
                 is_offscreen,
                 has_keyboard_focus,
-                logon_foreground(pid as u32),
+                matches!(login_surface(), Some(LoginSurface::Logon(id)) if id == pid as u32),
             )
         }
     }
@@ -7436,59 +7472,42 @@ mod desktop_unlock {
         flush_chunk(&mut chunk)
     }
 
-    fn run(password: Option<&str>) -> Option<()> {
+    fn run(password: Option<&str>) -> Option<DesktopUnlockStatus> {
         const UNLOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(3500);
         let started = std::time::Instant::now();
         let ui: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()? };
-        let mut field = password_box(&ui);
-        if field.is_none() && password.is_none() && locked_or_prelogin() {
-            // Dismiss the Windows 10/11 lock curtain with a held VK_SPACE tap (bare VK_SHIFT does
-            // not dismiss Spotlight/clock curtains, and 0ms instant batches can be swallowed by the
-            // wake/curtain frame) only when no visible foreground LogonUI edit control is focused,
-            // then wait up to ~2.2s with one gentle retry at ~800ms for LogonUI.exe to slide up.
-            if started.elapsed() >= std::time::Duration::from_secs(3)
-                || !query_active_input_desktop_name()?.eq_ignore_ascii_case("Winlogon")
+        let mut state = login_field(&ui)?;
+        if password.is_none() && !matches!(state, LoginField::Ready(_)) {
+            let mut retries = 0;
+            if matches!(state, LoginField::Curtain)
+                && started.elapsed() < UNLOCK_BUDGET
+                && !any_visible_logon_edit_focused(&ui)
+                && !send_vk_tap_with_hold(0x20, 30)
             {
                 return None;
             }
-            let mut curtain_dismissed = false;
-            let mut dismiss_retries: u8 = 0;
-            if !any_visible_logon_edit_focused(&ui) {
-                if !send_vk_tap_with_hold(0x20, 30) {
-                    return None;
-                }
-                curtain_dismissed = true;
-            }
             for step in 1..=LOCK_CURTAIN_POLL_STEPS {
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                field = password_box(&ui);
-                if field.is_some() || !locked_or_prelogin() {
+                state = login_field(&ui)?;
+                if matches!(state, LoginField::Ready(_)) || started.elapsed() >= UNLOCK_BUDGET {
                     break;
                 }
-                let on_winlogon = query_active_input_desktop_name()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("Winlogon"));
                 if should_retry_lock_curtain_dismiss(
                     step,
-                    dismiss_retries,
-                    on_winlogon,
+                    retries,
+                    matches!(state, LoginField::Curtain),
                     any_visible_logon_edit_focused(&ui),
-                ) && send_vk_tap_with_hold(0x20, 35)
+                )
                 {
-                    curtain_dismissed = true;
-                    dismiss_retries = 1;
+                    send_vk_tap_with_hold(0x20, 35).then_some(())?;
+                    retries += 1;
                 }
             }
-            kuku_proto::record_diag(
-                kuku_proto::DiagLevel::Info,
-                "host.unlock",
-                &format!(
-                    "[win_unlock] curtain_dismiss={curtain_dismissed} retries={dismiss_retries} password_box_found={}",
-                    field.is_some()
-                ),
-            );
         }
-        let field = field?;
+        let LoginField::Ready(field) = state else {
+            return password.is_none().then_some(DesktopUnlockStatus::Waiting);
+        };
         // Windows 10/11 XAML LogonUI.exe PasswordBoxAutomationPeer often omits or blocks
         // writable UIA ValuePattern; only fail closed if ValuePattern explicitly reports ReadOnly.
         let writable_value_pattern: Option<IUIAutomationValuePattern> = unsafe {
@@ -7537,10 +7556,14 @@ mod desktop_unlock {
                 send_vk_tap(0x0d).then_some(())?;
             }
         }
-        Some(())
+        Some(DesktopUnlockStatus::Complete)
     }
 
     pub(crate) fn unlock_password_field(password: Option<&str>) -> bool {
+        unlock_password_status(password) == DesktopUnlockStatus::Complete
+    }
+
+    pub(crate) fn unlock_password_status(password: Option<&str>) -> DesktopUnlockStatus {
         let mode = if password.is_some() { "submit" } else { "probe" };
         // Bind before COM can create any thread-owned windows.
         if !locked_or_prelogin()
@@ -7552,7 +7575,7 @@ mod desktop_unlock {
                 "host.unlock",
                 &format!("win_unlock mode={mode} ok=false reason=skip_not_winlogon"),
             );
-            return false;
+            return DesktopUnlockStatus::Rejected;
         }
         unsafe {
             if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
@@ -7561,21 +7584,21 @@ mod desktop_unlock {
                     "host.unlock",
                     &format!("win_unlock mode={mode} ok=false reason=com_init_failed"),
                 );
-                return false;
+                return DesktopUnlockStatus::Rejected;
             }
-            let result = run(password).is_some();
+            let result = run(password).unwrap_or(DesktopUnlockStatus::Rejected);
             CoUninitialize();
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Info,
                 "host.unlock",
-                &format!("win_unlock mode={mode} ok={result}"),
+                &format!("win_unlock mode={mode} status={result:?}"),
             );
             result
         }
     }
 }
 
-pub(crate) use desktop_unlock::unlock_password_field;
+pub(crate) use desktop_unlock::{unlock_password_field, unlock_password_status};
 
 struct WinUiWalkCtx {
     mon_x: i32,

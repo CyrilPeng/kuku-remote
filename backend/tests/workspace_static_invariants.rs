@@ -411,12 +411,21 @@ fn bug_d07_02_and_d01_06_release_gates_require_official_seed_and_portable_relay_
         );
     }
 
+    let remote_workflow_rel = if root.is_monorepo() {
+        "kuku-remote/oss-overlay/.github/workflows/release.yml"
+    } else {
+        ".github/workflows/release.yml"
+    };
+    let remote_workflow = fs::read_to_string(root.join(remote_workflow_rel))
+        .expect("read kuku-remote release workflow");
+    assert!(
+        remote_workflow.contains("KUKU_RELEASE_TAG_SEED")
+            && remote_workflow.contains("KUKU_OFFICIAL_RELEASE"),
+        "BUG-D07-02 regression: {remote_workflow_rel} must enforce KUKU_RELEASE_TAG_SEED + KUKU_OFFICIAL_RELEASE"
+    );
+
     let workflow = fs::read_to_string(root.join(".github/workflows/release.yml"))
         .expect("read release workflow");
-    assert!(
-        workflow.contains("KUKU_RELEASE_TAG_SEED") && workflow.contains("KUKU_OFFICIAL_RELEASE"),
-        "BUG-D07-02 regression: .github/workflows/release.yml must enforce KUKU_RELEASE_TAG_SEED + KUKU_OFFICIAL_RELEASE"
-    );
     assert!(
         workflow.contains("musl"),
         "BUG-D01-06 regression: .github/workflows/release.yml must build portable Linux binaries with musl (no GLIBC 2.39 requirement)"

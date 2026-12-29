@@ -1019,6 +1019,22 @@ fn ooo_recovery_grace_ms(eff_rtt_ms: u32) -> u64 {
     u64::from(eff_rtt_ms.saturating_mul(2).saturating_add(60)).clamp(220, 420)
 }
 
+/// Frame-size-aware OOO survival grace (`fb_94ee07d0`): a smoothly paced 2K/4K HEVC IDR
+/// (`48..=250+` fragments) over WAN/5G takes 150–300ms just to transmit plus 1–2 RTTs for
+/// selective NACK/RTX; tiny 1-fragment trailing P-frames must NEVER evict an in-flight large
+/// IDR at `220ms` before its tail retransmissions arrive!
+#[inline]
+pub fn ooo_recovery_grace_for_frame_ms(eff_rtt_ms: u32, frag_total: u16) -> u64 {
+    let base = ooo_recovery_grace_ms(eff_rtt_ms);
+    if frag_total >= 128 {
+        base.max(u64::from(eff_rtt_ms.saturating_mul(5).saturating_add(550)).clamp(750, 1_200))
+    } else if frag_total >= 48 {
+        base.max(u64::from(eff_rtt_ms.saturating_mul(4).saturating_add(380)).clamp(520, 900))
+    } else {
+        base
+    }
+}
+
 #[inline]
 fn tlp_retry_delay_ms(eff_rtt_ms: u32) -> u64 {
     u64::from(eff_rtt_ms.saturating_add(eff_rtt_ms / 4).saturating_add(12)).clamp(35, 180)
@@ -1027,6 +1043,20 @@ fn tlp_retry_delay_ms(eff_rtt_ms: u32) -> u64 {
 #[inline]
 fn tlp_max_age_ms(eff_rtt_ms: u32) -> u64 {
     u64::from(eff_rtt_ms.saturating_mul(4).saturating_add(80)).clamp(360, 600)
+}
+
+#[inline]
+pub fn tlp_max_age_for_frame_ms(eff_rtt_ms: u32, frag_total: u16) -> u64 {
+    tlp_max_age_ms(eff_rtt_ms).max(ooo_recovery_grace_for_frame_ms(eff_rtt_ms, frag_total))
+}
+
+#[inline]
+fn tlp_max_missing_for_frame(frag_total: u16) -> u16 {
+    if frag_total >= 128 {
+        (frag_total / 2).clamp(64, 160)
+    } else {
+        64
+    }
 }
 
 /// Client-side zero-HOL-blocking UDP video frame reassembler with 0ms block XOR parity recovery
@@ -1167,7 +1197,6 @@ impl UdpVideoReassembler {
         let eff_rtt = if rtt_ms == 0 { 28 } else { rtt_ms };
         let tlp_silence = Duration::from_millis(u64::from((eff_rtt / 2).clamp(10, 24)));
         let retry_delay = Duration::from_millis(tlp_retry_delay_ms(eff_rtt));
-        let max_age = Duration::from_millis(tlp_max_age_ms(eff_rtt));
         let mut out = Vec::new();
         let mut seqs: Vec<u32> = self.in_flight.keys().copied().collect();
         seqs.sort_unstable();
@@ -1175,8 +1204,10 @@ impl UdpVideoReassembler {
             let Some(entry) = self.in_flight.get_mut(&seq) else {
                 continue;
             };
+            let max_age = Duration::from_millis(tlp_max_age_for_frame_ms(eff_rtt, entry.frag_total));
+            let max_missing = tlp_max_missing_for_frame(entry.frag_total);
             if now.saturating_duration_since(entry.started_at) >= max_age
-                || entry.frag_total.saturating_sub(entry.received_count) > 64
+                || entry.frag_total.saturating_sub(entry.received_count) > max_missing
                 || now.saturating_duration_since(entry.last_pkt_at) < tlp_silence
             {
                 continue;
@@ -1272,13 +1303,24 @@ impl UdpVideoReassembler {
         for part in finished.chunks.into_iter().flatten() {
             full.extend_from_slice(&part);
         }
-        let ooo_grace = Duration::from_millis(ooo_recovery_grace_ms(self.last_rtt_ms));
+        let rtt_for_grace = self.last_rtt_ms;
         self.in_flight.retain(|&s, f| {
             if s >= frame_seq {
-                now.saturating_duration_since(f.started_at) < Duration::from_millis(650)
+                let max_age_ms = if f.frag_total >= 128 {
+                    1_400
+                } else if f.frag_total >= 48 {
+                    950
+                } else {
+                    650
+                };
+                now.saturating_duration_since(f.started_at) < Duration::from_millis(max_age_ms)
             } else {
-                // Keep young (RTT-scaled 220..=420ms) incomplete older frames alive so 1-RTT
-                // NACK/RTX + Parity FEC finish recovering out-of-order packets instead of PLI storms.
+                // Keep young incomplete older frames alive (scaled up for large 2K/4K IDRs) so
+                // 1-RTT NACK/RTX + Parity FEC finish recovering instead of triggering PLI storms.
+                let ooo_grace = Duration::from_millis(ooo_recovery_grace_for_frame_ms(
+                    rtt_for_grace,
+                    f.frag_total,
+                ));
                 let keep = now.saturating_duration_since(f.started_at) < ooo_grace;
                 if !keep {
                     loss_detected = true;
@@ -1337,11 +1379,22 @@ impl UdpVideoReassembler {
                 self.collect_older_frame_nacks(frame_seq, now, &mut nack_requests);
             }
             let mut expired_older_loss = false;
-            let ooo_grace = Duration::from_millis(ooo_recovery_grace_ms(self.last_rtt_ms));
+            let rtt_for_grace = self.last_rtt_ms;
             self.in_flight.retain(|&s, f| {
                 if s >= frame_seq {
-                    now.saturating_duration_since(f.started_at) < Duration::from_millis(650)
+                    let max_age_ms = if f.frag_total >= 128 {
+                        1_400
+                    } else if f.frag_total >= 48 {
+                        950
+                    } else {
+                        650
+                    };
+                    now.saturating_duration_since(f.started_at) < Duration::from_millis(max_age_ms)
                 } else {
+                    let ooo_grace = Duration::from_millis(ooo_recovery_grace_for_frame_ms(
+                        rtt_for_grace,
+                        f.frag_total,
+                    ));
                     let keep = now.saturating_duration_since(f.started_at) < ooo_grace;
                     if !keep {
                         expired_older_loss = true;
@@ -6582,5 +6635,83 @@ mod tests {
         // At t + 1450ms, stale IDR is cleanly evicted.
         let loss_at_1450 = reasm.evict_stale(11, t0 + Duration::from_millis(1450));
         assert!(loss_at_1450);
+    }
+
+    #[test]
+    fn fb_94ee07d0_large_idr_survives_trailing_pframes_past_220ms_and_completes_via_rtx() {
+        // Reproduces fb_94ee07d0 (0.1.9.052 public WAN 5G P2P, RTT=30ms, 2560x1440 HEVC):
+        // Previously, a tiny 1-fragment trailing P-frame arriving at t+240ms evicted the in-flight
+        // 160-fragment IDR because `ooo_recovery_grace_ms(30)` was hardcoded to 220ms regardless
+        // of frame size, causing `no_prog=87`, `orphan=2657`, and `acked_seq=0` for 22 seconds!
+        assert_eq!(ooo_recovery_grace_for_frame_ms(30, 4), 220);
+        assert!(ooo_recovery_grace_for_frame_ms(30, 64) >= 520);
+        assert!(ooo_recovery_grace_for_frame_ms(30, 160) >= 750);
+        assert!(tlp_max_age_for_frame_ms(30, 160) >= 750);
+
+        let mut reasm = UdpVideoReassembler::default();
+        let t0 = Instant::now();
+        let _ = reasm.poll_tail_loss_nacks(t0, 30);
+
+        // Feed 158 of 160 fragments of IDR `seq = 100` (fragments 40 & 159 dropped in transit).
+        let frag_total = 160u16;
+        for idx in 0..frag_total {
+            if idx == 40 || idx == 159 {
+                continue;
+            }
+            let mut pkt = vec![0u8; 8 + 16];
+            pkt[0..4].copy_from_slice(&100u32.to_le_bytes());
+            pkt[4..6].copy_from_slice(&idx.to_le_bytes());
+            pkt[6..8].copy_from_slice(&frag_total.to_le_bytes());
+            pkt[8] = (idx & 0xFF) as u8;
+            let arrival = t0 + Duration::from_millis(u64::from(idx));
+            let out = reasm.push_datagram(UDP_PKT_VIDEO_FRAG, &pkt, arrival);
+            assert!(out.completed_frame.is_none());
+        }
+
+        // At t+240ms, t+270ms, t+300ms (all > old 220ms OOO grace!), 3 single-fragment P-frames
+        // arrive and complete. The large 160-fragment IDR MUST survive untouched!
+        for (i, pseq) in [101u32, 102, 103].into_iter().enumerate() {
+            let mut p = vec![0u8; 8 + 20];
+            p[0..4].copy_from_slice(&pseq.to_le_bytes());
+            p[4..6].copy_from_slice(&0u16.to_le_bytes());
+            p[6..8].copy_from_slice(&1u16.to_le_bytes());
+            let out = reasm.push_datagram(
+                UDP_PKT_VIDEO_FRAG,
+                &p,
+                t0 + Duration::from_millis(240 + (i as u64) * 30),
+            );
+            assert!(out.completed_frame.is_some());
+            assert!(
+                !out.loss_detected,
+                "trailing 1-frag P-frame #{pseq} must NOT evict in-flight 160-frag IDR at {}ms",
+                240 + i * 30
+            );
+        }
+
+        // At t+380ms, TLP scanner must still emit NACKs for the missing IDR fragments (not expired at 360ms).
+        let tlp = reasm.poll_tail_loss_nacks(t0 + Duration::from_millis(380), 30);
+        assert!(
+            tlp.iter().any(|(seq, miss)| *seq == 100 && miss.contains(&159)),
+            "TLP must keep recovering large 160-frag IDR past 360ms: {tlp:?}"
+        );
+
+        // At t+410ms, the two RTX fragments arrive and the full IDR completes cleanly!
+        for (idx, expect_done) in [(40u16, false), (159u16, true)] {
+            let mut rtx = vec![0u8; 8 + 16];
+            rtx[0..4].copy_from_slice(&100u32.to_le_bytes());
+            rtx[4..6].copy_from_slice(&idx.to_le_bytes());
+            rtx[6..8].copy_from_slice(&frag_total.to_le_bytes());
+            rtx[8] = (idx & 0xFF) as u8;
+            let out = reasm.push_datagram(
+                UDP_PKT_VIDEO_RTX,
+                &rtx,
+                t0 + Duration::from_millis(410),
+            );
+            assert_eq!(out.completed_frame.is_some(), expect_done);
+            if expect_done {
+                assert!(out.rtx_recovered);
+                assert_eq!(out.completed_frame.unwrap().len(), 160 * 16);
+            }
+        }
     }
 }

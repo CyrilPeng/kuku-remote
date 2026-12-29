@@ -11,8 +11,8 @@
     "kukuvm/kuku-apk",
     "kukuvm/kuku-gfx"
   ],
-  "manifestHash": "35816cb24f238f7427a774ec8c95d54e4fa26ac0b3fac2384fb186de7b29f525",
-  "count": 11,
+  "manifestHash": "d5ed798d785cd23d1b6929bc43ba80b527aa90b1177637c4a1dac42df58e377a",
+  "count": 12,
   "contributors": [
     {
       "githubLogin": "WilliamWang1721",
@@ -142,6 +142,17 @@
       "firstContributionAt": null,
       "source": "community_acknowledgement",
       "note": "Early community feedback, testing & suggestions"
+    },
+    {
+      "githubLogin": "Azincc",
+      "githubId": 25275727,
+      "profileUrl": "https://github.com/Azincc",
+      "avatarUrl": "https://avatars.githubusercontent.com/u/25275727?v=4&s=96",
+      "prCount": 0,
+      "repos": [],
+      "firstContributionAt": null,
+      "source": "community_acknowledgement",
+      "note": "PR #123 integrated (single-subscriber window-drag encode backlog draining)"
     }
   ]
 }

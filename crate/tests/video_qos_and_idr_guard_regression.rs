@@ -569,3 +569,81 @@ fn fb_df9c2f06_overlay_smooth_slow_start_prevents_60fps_cold_burst() {
     assert_eq!(direct_wan.initial_fps_cap, None);
     assert_eq!(direct_wan.max_in_flight_frames_cap, None);
 }
+
+#[test]
+fn fb_94ee07d0_udp_only_p2p_demote_gate_and_source_invariants() {
+    let server_rs = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/server.rs"),
+    )
+    .expect("read src/server.rs");
+
+    // 1. `process_inbound_video_ack` MUST take `allow_reliable_udp_demote: bool` directly so no
+    //    call site (especially the main `tokio::select!` `udp_inbound_rx.recv()` arm!) can ever
+    //    forget the C4.2 gate and trigger the 52x `udp_loss_pli` IDR death spiral.
+    let sig_start = server_rs
+        .find("fn process_inbound_video_ack(")
+        .expect("process_inbound_video_ack definition");
+    let sig_end = server_rs[sig_start..]
+        .find(") {")
+        .expect("process_inbound_video_ack signature end");
+    let sig = &server_rs[sig_start..sig_start + sig_end];
+    assert!(
+        sig.contains("allow_reliable_udp_demote: bool"),
+        "fb_94ee07d0 regression: process_inbound_video_ack must accept allow_reliable_udp_demote: bool"
+    );
+
+    // 2. Call sites must NOT strip `VIDEO_ACK_FLAG_UDP_LOSS_HINT` before calling
+    //    `process_inbound_video_ack`, otherwise VideoQosController::on_ack on `udp://` WAN P2P
+    //    goes blind to packet loss and never cuts bitrate or escalates FEC.
+    assert!(
+        !server_rs.contains("ack.flags &= !(kuku_proto::VIDEO_ACK_FLAG_DEMOTE_UDP\n"),
+        "fb_94ee07d0 regression: must not strip VIDEO_ACK_FLAG_UDP_LOSS_HINT before qos.on_ack"
+    );
+
+    // 3. `SwitchLeg` (in-band Relay -> DirectP2p migration) must reset per-leg UDP demotion
+    //    strikes/windows AND arm `WanP2pDirect` slow-start so migrated WAN P2P neither inherits
+    //    relay strikes nor blasts uncapped bitrate.
+    assert!(
+        server_rs.contains("reset_host_udp_demote_state_on_leg_switch("),
+        "fb_94ee07d0 regression: SwitchLeg must call reset_host_udp_demote_state_on_leg_switch"
+    );
+    let sw_pos = server_rs
+        .find("ServerCtrlOutbound::SwitchLeg(Box::new(")
+        .expect("SwitchLeg send site");
+    let sw_window = &server_rs[sw_pos..(sw_pos + 1800).min(server_rs.len())];
+    assert!(
+        sw_window.contains("reset_host_udp_demote_state_on_leg_switch(")
+            && sw_window.contains("arm_wan_p2p_or_overlay_slow_start("),
+        "fb_94ee07d0 regression: SwitchLeg into WanP2pDirect must reset UDP demote state and arm WAN P2P slow-start"
+    );
+}
+
+#[test]
+fn fb_94ee07d0_large_idr_ooo_grace_tlp_and_drought_pli_throttle() {
+    // 1. Large 2K/4K IDRs (>= 48 / >= 128 frags) must get extended OOO survival grace & TLP age
+    //    so trailing 1-fragment P-frames at 240ms never murder an in-flight WAN IDR.
+    assert_eq!(
+        kuku_remote::udp_fast::ooo_recovery_grace_for_frame_ms(30, 1),
+        220
+    );
+    assert!(kuku_remote::udp_fast::ooo_recovery_grace_for_frame_ms(30, 64) >= 520);
+    assert!(kuku_remote::udp_fast::ooo_recovery_grace_for_frame_ms(30, 180) >= 750);
+    assert!(kuku_remote::udp_fast::tlp_max_age_for_frame_ms(30, 180) >= 750);
+
+    // 2. Client `udp://` drought recovery PLI must be exponentially throttled (never every 330ms).
+    let mut last_pli_ms = 0u64;
+    let mut streak = 0u8;
+    let mut emitted = 0u32;
+    for tick in 0..30u64 {
+        let now_ms = 1_000 + tick * 330; // ~10s of 330ms blackhole ticks
+        if kuku_remote::client::should_emit_udp_only_drought_pli(now_ms, last_pli_ms, streak) {
+            emitted += 1;
+            last_pli_ms = now_ms;
+            streak = streak.saturating_add(1);
+        }
+    }
+    assert!(
+        (3..=5).contains(&emitted),
+        "fb_94ee07d0 regression: 10s of 330ms drought ticks on udp:// must emit 3..=5 throttled PLIs (not 30!), got {emitted}"
+    );
+}

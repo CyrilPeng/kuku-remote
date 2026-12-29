@@ -3451,6 +3451,21 @@ fn udp_loss_pli_interval_ms(streak: u8) -> u64 {
     }
 }
 
+/// Exponential backoff interval for `udp://`-only post-activation drought PLI recovery
+/// (`fb_94ee07d0`): prevents the 330ms blackhole watchdog from spamming 3 PLIs/sec into a
+/// congested WAN P2P link when `C4.2` forbids demoting into `UdpReliableStream`.
+pub fn should_emit_udp_only_drought_pli(now_ms: u64, last_pli_ms: u64, streak: u8) -> bool {
+    if last_pli_ms == 0 {
+        return true;
+    }
+    let min_interval_ms = match streak {
+        0 => 1_200,
+        1 => 2_000,
+        _ => 3_000,
+    };
+    now_ms.saturating_sub(last_pli_ms) >= min_interval_ms
+}
+
 #[inline]
 fn should_request_no_progress_pli(consecutive_no_progress: u32, stall_elapsed: Duration) -> bool {
     (consecutive_no_progress >= 3 && stall_elapsed >= Duration::from_millis(40))
@@ -5461,6 +5476,8 @@ impl KrpRemoteClient {
                 let mut demote_track = UdpDemoteRecoveryTrack::default();
                 let mut preconfirm_no_idr_ticks = 0u8;
                 let mut preconfirm_demoted = false;
+                let mut udp_only_drought_last_pli_ms = 0u64;
+                let mut udp_only_drought_pli_streak = 0u8;
                 let mut check_tick = tokio::time::interval(Duration::from_millis(330));
                 check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 check_tick.tick().await;
@@ -5612,6 +5629,8 @@ impl KrpRemoteClient {
                                     ));
                                 } else {
                                     sub_track.udp_video_stall_ticks = 0;
+                                    udp_only_drought_last_pli_ms = 0;
+                                    udp_only_drought_pli_streak = 0;
                                     if act_ms > 0
                                         && last_v_ms >= act_ms.max(sub_ms)
                                         && demote_track.on_healthy_udp_frame(now_ms, last_v_ms)
@@ -5623,11 +5642,25 @@ impl KrpRemoteClient {
                                     if !crate::p2p::subtransport::allow_udp_video_demotion_to_reliable(
                                         is_shared_udp_session,
                                     ) {
-                                        // Hard invariant (`C4.2`): on pure `udp://` sessions, NEVER
-                                        // demote video into `UdpReliableStream` over the same UDP
-                                        // 4-tuple; request a fresh keyframe and keep KRP-UDP active!
+                                        // Hard invariant (`C4.2` + `fb_94ee07d0`): on pure `udp://`
+                                        // sessions, NEVER demote video into `UdpReliableStream` over
+                                        // the same UDP 4-tuple, and NEVER spam PLIs on every 330ms
+                                        // tick — throttle drought recovery PLIs exponentially so
+                                        // QoS bitrate backoff + FEC can converge cleanly!
                                         sub_track.udp_video_stall_ticks = 0;
-                                        let _ = cli_bh.request_keyframe_with_loss_hint();
+                                        if should_emit_udp_only_drought_pli(
+                                            now_ms,
+                                            udp_only_drought_last_pli_ms,
+                                            udp_only_drought_pli_streak,
+                                        ) {
+                                            udp_only_drought_last_pli_ms = now_ms;
+                                            udp_only_drought_pli_streak =
+                                                udp_only_drought_pli_streak.saturating_add(1);
+                                            cli_bh
+                                                .udp_loss_pli_count
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            let _ = cli_bh.request_keyframe_with_loss_hint();
+                                        }
                                         continue;
                                     }
                                     sub_track.udp_video_stall_ticks = 0;
@@ -8229,6 +8262,30 @@ impl KrpRemoteClient {
     /// downgrade the HUD classification to `"跨子网"` (`DirectNetwork::RoutedLan`).
     pub(crate) fn set_peer_same_wan(&self, same: bool) {
         self.peer.peer_same_wan.store(same, Ordering::Relaxed);
+    }
+
+    /// Returns `true` when a non-LAN Direct-P2P session terminated unexpectedly within `45s`
+    /// while either failing to deliver any decodable video frame or suffering sustained UDP loss
+    /// (`>= 15` loss events + `>= 8` PLIs), so `silent_upgrade` backs off instead of ping-ponging
+    /// back into a collapsing WAN P2P link every few seconds (`fb_94ee07d0`).
+    pub fn is_short_lived_wan_p2p_collapse(&self) -> bool {
+        let snap = self.active_transport.snapshot();
+        if snap.via_relay
+            || snap.transport_kind != TransportPathKind::DirectP2p
+            || snap.is_lan_endpoint
+            || self.direct_network().is_some_and(DirectNetwork::is_lan)
+        {
+            return false;
+        }
+        if self.session_started_at.elapsed() > Duration::from_secs(45) {
+            return false;
+        }
+        let no_decodable = self.frames.last_delivered_h264_seq() == 0
+            && !self.frames.has_decodable_initial_frame()
+            && self.tcp_video_frames_rx.load(Ordering::Relaxed) == 0;
+        let severe_udp_loss = self.udp_loss_events_count.load(Ordering::Relaxed) >= 15
+            && self.udp_loss_pli_count.load(Ordering::Relaxed) >= 8;
+        no_decodable || severe_udp_loss
     }
 
     /// Returns a concise, PII-free single-line diagnostic summary of the session's transport
@@ -11395,13 +11452,17 @@ impl KrpRemoteClient {
                     let mut reasm = crate::udp_fast::UdpVideoReassembler::default();
                     let mut rtt_filter = UdpRttMedianFilter::default();
                     let mut observed_reasm_epoch = cli_udp.frames.stream_epoch();
+                    let mut last_pli_at = Instant::now() - Duration::from_secs(10);
+                    let mut loss_pli_streak = 0u8;
+                    let mut no_progress_streak = 0u32;
+                    let mut first_no_progress_at: Option<Instant> = None;
                     let mut tlp_tick = tokio::time::interval(Duration::from_millis(14));
                     tlp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     let mut cur_sock = match ep_rx.sock.read().ok() {
                         Some(g) => Arc::clone(&g),
                         None => return,
                     };
-                    let handle_migrated_pkt =
+                    let mut handle_migrated_pkt =
                         |pkt: &mut [u8],
                          reasm: &mut crate::udp_fast::UdpVideoReassembler,
                          rtt_filter: &mut UdpRttMedianFilter,
@@ -11461,9 +11522,21 @@ impl KrpRemoteClient {
                                     if cur_epoch != *observed_reasm_epoch {
                                         *observed_reasm_epoch = cur_epoch;
                                         reasm.reset();
+                                        no_progress_streak = 0;
+                                        first_no_progress_at = None;
                                     }
                                     let outcome =
                                         reasm.push_datagram(kind, plain, Instant::now());
+                                    let oldest_inflight_seq = reasm.oldest_inflight_seq();
+                                    cli_udp
+                                        .udp_reasm_inflight_count
+                                        .store(reasm.inflight_count(), Ordering::Relaxed);
+                                    cli_udp
+                                        .udp_reasm_oldest_inflight_seq
+                                        .store(oldest_inflight_seq, Ordering::Relaxed);
+                                    cli_udp
+                                        .frames
+                                        .set_reasm_oldest_inflight_seq(oldest_inflight_seq);
                                     for (nack_seq, missing_idxs) in outcome.nack_requests {
                                         if let Ok(nack_pkt) =
                                             crate::udp_fast::seal_client_video_nack(
@@ -11471,16 +11544,86 @@ impl KrpRemoteClient {
                                                 nack_seq,
                                                 &missing_idxs,
                                             )
+                                            && ep_rx.try_send_dgram(cur_sock, &nack_pkt).is_ok()
                                         {
-                                            let _ = ep_rx.try_send_dgram(cur_sock, &nack_pkt);
+                                            cli_udp
+                                                .udp_nack_sent_count
+                                                .fetch_add(1, Ordering::Relaxed);
                                         }
                                     }
-                                    if let Some(full_pkt) = outcome.completed_frame
-                                        && ingest_inbound_video_packet(&cli_udp, &full_pkt)
-                                    {
+                                    if outcome.fec_recovered || outcome.rtx_recovered {
                                         cli_udp
-                                            .last_udp_video_rx_ms
-                                            .store(cur_mono_ms, Ordering::Relaxed);
+                                            .fec_recovered_count
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        cli_udp
+                                            .pending_ack_flags
+                                            .fetch_or(VIDEO_ACK_FLAG_FEC_RECOVERED, Ordering::Relaxed);
+                                    }
+                                    if outcome.loss_detected {
+                                        cli_udp
+                                            .udp_loss_events_count
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        cli_udp
+                                            .pending_ack_flags
+                                            .fetch_or(VIDEO_ACK_FLAG_UDP_LOSS_HINT, Ordering::Relaxed);
+                                        let min_pli_ms = udp_loss_pli_interval_ms(loss_pli_streak);
+                                        if last_pli_at.elapsed() >= Duration::from_millis(min_pli_ms) {
+                                            last_pli_at = Instant::now();
+                                            loss_pli_streak = loss_pli_streak.saturating_add(1);
+                                            cli_udp
+                                                .udp_loss_pli_count
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            let _ = cli_udp.request_keyframe_with_loss_hint();
+                                        }
+                                    } else if last_pli_at.elapsed() >= Duration::from_secs(3) {
+                                        loss_pli_streak = 0;
+                                    }
+                                    if let Some(full_pkt) = outcome.completed_frame {
+                                        if ingest_inbound_video_packet(&cli_udp, &full_pkt) {
+                                            no_progress_streak = 0;
+                                            first_no_progress_at = None;
+                                            if !outcome.loss_detected {
+                                                loss_pli_streak = 0;
+                                            }
+                                            cli_udp
+                                                .last_udp_video_rx_ms
+                                                .store(cur_mono_ms, Ordering::Relaxed);
+                                        } else {
+                                            cli_udp
+                                                .udp_no_progress_frames_count
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            cli_udp
+                                                .udp_orphan_pkts_count
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            if VideoFrameHeader::decode_packet_with_hybrid(&full_pkt)
+                                                .is_ok_and(|(hdr, _, _)| !hdr.keyframe)
+                                            {
+                                                let now = Instant::now();
+                                                no_progress_streak =
+                                                    no_progress_streak.saturating_add(1);
+                                                let stall_since =
+                                                    *first_no_progress_at.get_or_insert(now);
+                                                if should_request_no_progress_pli(
+                                                    no_progress_streak,
+                                                    now.saturating_duration_since(stall_since),
+                                                ) {
+                                                    let min_pli_ms =
+                                                        udp_loss_pli_interval_ms(loss_pli_streak);
+                                                    if last_pli_at.elapsed()
+                                                        >= Duration::from_millis(min_pli_ms)
+                                                    {
+                                                        last_pli_at = now;
+                                                        loss_pli_streak =
+                                                            loss_pli_streak.saturating_add(1);
+                                                        cli_udp
+                                                            .udp_loss_pli_count
+                                                            .fetch_add(1, Ordering::Relaxed);
+                                                        let _ =
+                                                            cli_udp.request_keyframe_with_loss_hint();
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -18248,5 +18391,22 @@ mod tests {
         client.disconnect();
         let _ = shut_tx.send(true);
         let _ = std::fs::remove_dir_all(&stage_dir);
+    }
+
+    #[test]
+    fn fb_94ee07d0_udp_only_drought_pli_is_exponentially_throttled() {
+        // First drought PLI fires immediately when `last_pli_ms == 0`.
+        assert!(should_emit_udp_only_drought_pli(1_000, 0, 0));
+        // Streak 0 -> 1200ms floor (330ms / 660ms / 990ms watchdog ticks must NOT spam PLIs).
+        assert!(!should_emit_udp_only_drought_pli(1_330, 1_000, 0));
+        assert!(!should_emit_udp_only_drought_pli(2_199, 1_000, 0));
+        assert!(should_emit_udp_only_drought_pli(2_200, 1_000, 0));
+        // Streak 1 -> 2000ms floor.
+        assert!(!should_emit_udp_only_drought_pli(4_199, 2_200, 1));
+        assert!(should_emit_udp_only_drought_pli(4_200, 2_200, 1));
+        // Streak >= 2 -> 3000ms cap.
+        assert!(!should_emit_udp_only_drought_pli(7_199, 4_200, 2));
+        assert!(should_emit_udp_only_drought_pli(7_200, 4_200, 2));
+        assert!(should_emit_udp_only_drought_pli(10_200, 7_200, 9));
     }
 }

@@ -11,6 +11,8 @@ use kuku_proto::{
     RemoteFileEntry, RemoteNodeKind, RemoteSystemTelemetry, RemoteTargetSummary,
     TargetCapabilities, TerminalTargetCapabilities, VideoFrameCodec, account_hint_for_user,
 };
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+use kuku_remote::server::DesktopUnlockStatus;
 use kuku_remote::{
     HostIdentityKeypair, PtySessionManager, RemoteHostBackend, collect_host_system_telemetry,
     detect_local_lan_ips, now_epoch_ms, spawn_krp_host_server, spawn_lan_discovery_responder,
@@ -5081,17 +5083,22 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     fn desktop_unlock(&self, password: Option<&str>) -> bool {
+        self.desktop_unlock_status(password) == DesktopUnlockStatus::Complete
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    fn desktop_unlock_status(&self, password: Option<&str>) -> DesktopUnlockStatus {
         if self.is_shield_paused() || !self.is_desktop_host() || self.active_controller_count() != 1
         {
-            return false;
+            return DesktopUnlockStatus::Rejected;
         }
         #[cfg(target_os = "windows")]
         {
-            crate::win_service::try_desktop_unlock(password).unwrap_or(false)
+            crate::win_service::try_desktop_unlock(password).unwrap_or(DesktopUnlockStatus::Rejected)
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            desktop_host::desktop_unlock_password_field(password)
+            desktop_host::desktop_unlock_password_field(password).into()
         }
     }
 

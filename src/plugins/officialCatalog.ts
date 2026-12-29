@@ -59,7 +59,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
   },
   {
     id: "kuku.port-mapping",
-    version: "1.1.0",
+    version: "1.1.1",
     trustTier: "official",
     runtimeTier: 3,
     topology: "dual_peer",
@@ -118,7 +118,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
   },
   {
     id: "kuku.screen-wall",
-    version: "1.1.0",
+    version: "1.1.1",
     trustTier: "official",
     runtimeTier: 2,
     topology: "controller_only",

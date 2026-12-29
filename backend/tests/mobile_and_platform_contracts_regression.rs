@@ -220,3 +220,56 @@ fn issue_122_macos_ac_only_keep_awake_cross_layer_contract() {
         "Issue #122 regression: expected 10 locale files under kuku-remote/src/i18n/locales"
     );
 }
+
+#[test]
+fn android_accessibility_touch_synthesizer_prevents_double_tap_and_hold_rapid_click_loop() {
+    // Regression for fb_5cac575c (Android -> Android single tap producing 2+ clicks and
+    // press-and-hold rapid-clicking):
+    // 1. TAP_COALESCE_MS must cover standard >= 100ms human tap durations so single taps coalesce
+    //    into one atomic `willContinue = false` stroke instead of splitting across Binder slices.
+    // 2. HOLD_STATIONARY_SLICE_MS must avoid 28-40ms Binder continuation churn on stationary holds.
+    // 3. `onCancelled` MUST NOT dispatch `dispatchTrackedRescueTap` (causes phantom double-taps
+    //    after an already-accepted touch) and MUST suppress cancelled active holds until `UP`
+    //    (`suppressedUntilUp = true`) instead of restarting `StrokeDescription` in a rapid-click loop.
+    let synth_path = repo_root()
+        .join("kuku-remote/plugins/tauri-plugin-kuku-android/src/agentMain/kotlin/com/kukuvm/remote/agent/AccessibilitySlotSynthesizer.kt");
+    let src = fs::read_to_string(&synth_path).expect("read AccessibilitySlotSynthesizer.kt");
+
+    assert!(
+        src.contains("private const val TAP_COALESCE_MS = 110L"),
+        "fb_5cac575c: TAP_COALESCE_MS must stay >= 100ms (110L) so normal taps coalesce atomically"
+    );
+    assert!(
+        src.contains("private const val HOLD_STATIONARY_SLICE_MS = 100L"),
+        "fb_5cac575c: HOLD_STATIONARY_SLICE_MS must stay >= 100ms to prevent Binder race cancels during long-press"
+    );
+    assert!(
+        src.contains("var downDispatched: Boolean = false")
+            && src.contains("var suppressedUntilUp: Boolean = false"),
+        "fb_5cac575c: SlotState must track downDispatched and suppressedUntilUp"
+    );
+
+    let on_cancelled_start = src
+        .find("override fun onCancelled(gestureDescription: GestureDescription?)")
+        .expect("onCancelled callback");
+    let after_on_cancelled = &src[on_cancelled_start..];
+    let on_cancelled_end = after_on_cancelled
+        .find("var skippedByEpoch = false")
+        .expect("end of callback block");
+    let on_cancelled_body = &after_on_cancelled[..on_cancelled_end];
+
+    assert!(
+        !on_cancelled_body.contains("dispatchTrackedRescueTap"),
+        "fb_5cac575c: onCancelled MUST NEVER fire dispatchTrackedRescueTap on an already-accepted gesture"
+    );
+    assert!(
+        on_cancelled_body.contains("s.suppressedUntilUp = true"),
+        "fb_5cac575c: onCancelled must suppress cancelled held slots until UP instead of looping ACTION_DOWN"
+    );
+    assert!(
+        src.contains("val isRejectedAtomicTap = meta.wasClosing")
+            && src.contains("!meta.wasContinuation")
+            && src.contains("!s.downDispatched"),
+        "fb_5cac575c: rescue tap is only allowed when dispatchGesture synchronously returned false on an atomic non-continuation tap"
+    );
+}
