@@ -6801,7 +6801,8 @@ pub async fn desktop_unlock(
                 target_id: Some(target_id),
                 payload,
             },
-            4,
+            // The host waits up to five seconds for the desktop worker.
+            6,
         )
         .await;
     Ok(matches!(

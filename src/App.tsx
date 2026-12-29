@@ -12096,97 +12096,59 @@ export default function App() {
   const [unlockFrame, setUnlockFrame] = useState<{ host: string; target: string } | null>(null);
   const unlockPreference = activeHostId ? autoUnlockMap[activeHostId] : undefined;
   useEffect(() => {
-    const clearUnlockRetryTimer = () => {
+    if (!activeHostId || !activeTargetId || !activeHostConnected || !desktopUnlockStage ||
+        !stageContextActive || unlockFrame?.host !== activeHostId || unlockFrame.target !== activeTargetId ||
+        unlockChecked.current.has(activeHostId)) return;
+    if (streamStale || stageReconnectStatus?.active) return;
+    if (viewOnlyMode || !windowDocVisible || miniPipOpen || inSystemPip ||
+        !unlockPreference?.enabled || !unlockPreference.password) {
+      unlockChecked.current.add(activeHostId);
+      return;
+    }
+
+    let cancelled = false;
+    const cancel = () => {
+      cancelled = true;
       if (unlockRetryTimerRef.current !== null) {
         window.clearTimeout(unlockRetryTimerRef.current);
         unlockRetryTimerRef.current = null;
       }
     };
-    if (!activeHostId || !activeTargetId || !activeHostConnected || !desktopUnlockStage ||
-        !stageContextActive || unlockFrame?.host !== activeHostId || unlockFrame.target !== activeTargetId ||
-        unlockChecked.current.has(activeHostId)) return;
-    const effectiveUnlockPref = resolveEffectiveDesktopUnlockPreference(
-      activeHostId,
-      unlockPreference,
-      unlockPair
-    );
-    // Do not burn unlockChecked during transient reconnect/stale state or while
-    // desktopUnlockIdentity IPC is still in flight for a legacy unbound entry.
-    if (streamStale || stageReconnectStatus?.active) return;
-    if (
-      unlockPreference?.enabled &&
-      unlockPreference.password &&
-      !effectiveUnlockPref?.hostKey &&
-      unlockIdentitySettledHost !== activeHostId
-    ) {
-      return;
-    }
-    // Do not replay after screen switches, app resume, a dropped route or a settings edit.
-    unlockChecked.current.add(activeHostId);
-    if (viewOnlyMode || !windowDocVisible || miniPipOpen || inSystemPip ||
-        !effectiveUnlockPref?.enabled || !effectiveUnlockPref.hostKey) return;
-    let cancelled = false;
-    const cancel = () => {
-      cancelled = true;
-      clearUnlockRetryTimer();
+    const onInteraction = () => {
+      unlockChecked.current.add(activeHostId);
+      cancel();
     };
-    const current = () => !cancelled && document.visibilityState === "visible" &&
+    const current = () => !cancelled && unlockChecked.current.has(activeHostId) &&
+      document.visibilityState === "visible" &&
       activeHostIdRef.current === activeHostId && activeTargetIdRef.current === activeTargetId &&
       !viewOnlyModeRef.current && !manualDisconnectIdsRef.current.has(activeHostId);
-    window.addEventListener("pointerdown", cancel, true);
-    window.addEventListener("keydown", cancel, true);
-    document.addEventListener("visibilitychange", cancel);
-    const runUnlockAttempt = async (allowRetry: boolean): Promise<void> => {
-      let probeCalled = false;
-      let submitSucceeded = false;
-      let errored = false;
-      const wrappedSubmit = async (
-        host: string,
-        target: string,
-        key: string,
-        password: string | null
-      ): Promise<boolean> => {
-        try {
-          const ok = await remoteApi.desktopUnlock(host, target, key, password);
-          if (password === null) {
-            probeCalled = true;
-          } else if (ok) {
-            submitSucceeded = true;
-          }
-          return ok;
-        } catch {
-          errored = true;
-          return false;
-        }
-      };
-      await unlockOnFirstFrame(
-        activeHostId,
-        activeTargetId,
-        effectiveUnlockPref,
-        current,
-        wrappedSubmit
-      );
-      // Issue #111: Windows lockscreen clock cover may still be waking on frame 0;
-      // allow at most 1 delayed retry per connection if probe/unlock did not succeed.
-      if (allowRetry && !errored && !submitSucceeded && probeCalled && current()) {
-        clearUnlockRetryTimer();
-        unlockRetryTimerRef.current = window.setTimeout(() => {
-          unlockRetryTimerRef.current = null;
-          if (!current()) return;
-          void runUnlockAttempt(false).catch(() => {
-            /* No further retry, text fallback or logging of the credential. */
-          });
-        }, 1800);
+    window.addEventListener("pointerdown", onInteraction, true);
+    window.addEventListener("keydown", onInteraction, true);
+    document.addEventListener("visibilitychange", onInteraction);
+
+    // Even a saved key needs the current connection's identity. Otherwise the
+    // identity update tears down an in-flight probe after consuming the frame.
+    if (unlockIdentitySettledHost === activeHostId) {
+      unlockChecked.current.add(activeHostId);
+      const preference = resolveEffectiveDesktopUnlockPreference(activeHostId, unlockPreference, unlockPair);
+      if (unlockPair?.host === activeHostId && unlockPair.key === preference?.hostKey) {
+        const attempt = () => unlockOnFirstFrame(
+          activeHostId, activeTargetId, preference, current, remoteApi.desktopUnlock
+        );
+        void attempt().then((outcome) => {
+          if (outcome !== "retry_probe" || !current()) return;
+          unlockRetryTimerRef.current = window.setTimeout(() => {
+            unlockRetryTimerRef.current = null;
+            if (current()) void attempt().catch(cancel);
+          }, 1800);
+        }).catch(cancel);
       }
-    };
-    void runUnlockAttempt(true).catch(() => {
-      /* No retry, text fallback or logging of the credential. */
-    });
+    }
     return () => {
       cancel();
-      window.removeEventListener("pointerdown", cancel, true);
-      window.removeEventListener("keydown", cancel, true);
-      document.removeEventListener("visibilitychange", cancel);
+      window.removeEventListener("pointerdown", onInteraction, true);
+      window.removeEventListener("keydown", onInteraction, true);
+      document.removeEventListener("visibilitychange", onInteraction);
     };
   }, [activeHostId, activeTargetId, activeHostConnected, desktopUnlockStage, stageContextActive,
     unlockFrame, viewOnlyMode, windowDocVisible, streamStale, miniPipOpen, inSystemPip,

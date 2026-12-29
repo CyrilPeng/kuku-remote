@@ -1,7 +1,7 @@
 export interface DesktopUnlockPreference {
   enabled: boolean;
   password: string;
-  // Legacy entries remain manual until the owner re-enters the password on a paired host.
+  // Legacy entries may be bound when the paired host identity resolves.
   hostKey?: string;
 }
 
@@ -33,7 +33,7 @@ export function buildUpdatedDesktopUnlockPreference(params: {
   return { enabled, password, hostKey };
 }
 
-export const DESKTOP_UNLOCK_PROBE_BUDGET_MS = 5500;
+export const DESKTOP_UNLOCK_PROBE_BUDGET_MS = 6500;
 
 export function resolveEffectiveDesktopUnlockPreference(
   host: string,
@@ -66,12 +66,14 @@ export async function unlockOnFirstFrame(
   preference: DesktopUnlockPreference | undefined,
   current: () => boolean,
   submit: Submit
-): Promise<void> {
+): Promise<"retry_probe" | void> {
   if (!preference?.enabled || !preference.hostKey || !preference.password || !current()) return;
   const { hostKey, password } = preference;
   const started = performance.now();
   const ready = await submit(host, target, hostKey, null);
-  if (!ready || performance.now() - started >= DESKTOP_UNLOCK_PROBE_BUDGET_MS || !current()) return;
+  if (performance.now() - started >= DESKTOP_UNLOCK_PROBE_BUDGET_MS || !current()) return;
+  // A failed submit may have reached the host. Only a probe can be retried.
+  if (!ready) return "retry_probe";
   await submit(host, target, hostKey, password);
 }
 
