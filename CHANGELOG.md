@@ -4,6 +4,9 @@ All notable bug fixes, enhancements, and release notes are documented in this fi
 
 ## [Unreleased]
 
+### Test builds
+- **[检查 · CI]** 在临时分支对文件传输 PR 的提交 1ac01d6 执行 Rust 工作区检查、前端构建和传输回归测试。
+
 ### 🐛 Bug Fixes
 - **`transfer`** Keep other devices' desktop, audio and picture-in-picture state when cancelling or disconnecting a file transfer connection. Apply lock on exit only to desktop sessions.
 - **[修复 · `transfer`]** 取消文件连接或断开传输设备时保留其他设备的画中画、声音和桌面状态，纯文件连接不触发桌面退出锁屏。

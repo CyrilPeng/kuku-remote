@@ -1,0 +1,69 @@
+name: File transfer PR checks
+
+on:
+  push:
+    branches: [ci/independent-file-transfer-checks]
+
+permissions:
+  contents: read
+
+env:
+  KUKU_COMMUNITY_BUILD: '1'
+  KUKU_BUNDLE_PROFILE: offline-full
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  verify:
+    name: Verify file transfer PR on Ubuntu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1ac01d6df5b830877de458f07a27e1d9d247c928
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libssl-dev pkg-config build-essential nasm libx11-dev \
+            libxext-dev libxfixes-dev libxtst-dev libfontconfig1-dev libxkbcommon-dev
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run i18n:check
+      - name: Run transfer and session regression tests
+        run: >-
+          node --experimental-strip-types --test
+          src/utils/hostSessionScope.test.ts
+          src/utils/transferDevicePicker.test.ts
+          src/utils/bookmarkConnectRouting.test.ts
+          src/utils/fileTransferStore.test.ts
+          src/utils/stageTransferQueue.test.ts
+          src/utils/stageReconnectGuard.test.ts
+          src/utils/stageViewportPreferences.test.ts
+          src/utils/deviceRouteOverride.test.ts
+          src/utils/deviceEndpoints.test.ts
+          src/utils/deviceGrouping.test.ts
+          src/utils/smartClipboard.test.ts
+          src/utils/portMappingAutoConnect.test.ts
+      - run: node scripts/fetch-official-plugins.mjs --profile offline-full --strict
+      - run: pnpm run build
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+        id: clippy
+      - run: cargo test --workspace --locked
+        if: "!cancelled() && steps.clippy.outcome != 'skipped'"
