@@ -46,8 +46,10 @@ use kuku_remote::client::{
 use kuku_remote::server::{
     SessionCursorCaptureAggregator, calc_h264_qp_bounds, calc_q_values,
     compute_codec_scaled_bitrate_bps, compute_host_inband_wan_leg_switch_sync_params,
-    compute_overlay_cold_start_initial_bitrates, compute_overlay_slow_start_pacing,
+    compute_low_rtt_direct_clarity_floor_bps, compute_overlay_cold_start_initial_bitrates,
+    compute_overlay_slow_start_pacing, compute_perceptual_bitrate_cap_bps,
     compute_sw_enc_caps_for_link_with_samples, downscale_rgba_if_needed,
+    probe_link_h264_stream_hub_budget,
 };
 use kuku_remote::vault::{
     SavedHostBookmark, SavedHostEndpoint, SavedHostEndpointScope,
@@ -1443,5 +1445,141 @@ fn fb_7b04c0e6_strict_h264_idr_truth_and_nvenc_level_pin_reconfig_invariants() {
             && nvenc_d3d11_rs.contains("reconfig_forced_idr")
             && nvenc_d3d11_rs.contains("annex_b_has_h264_idr("),
         "fb_7b04c0e6 regression: nvenc_d3d11.rs must force IDR on FPS reconfigure and enforce strict NAL 5 H.264 IDR truth"
+    );
+}
+
+#[test]
+fn fb_df9c2f06_r17_direct_lan_and_low_rtt_h264_clarity_budget_guards() {
+    // 1. Direct LAN unprobed cold-start (`srtt_ms = 0.0`, UDP & initial TCP leg before pinhole),
+    //    Wi-Fi Direct LAN (`srtt_ms = 8.0`), and clean TCP Direct LAN (`tcp_video_active = true`,
+    //    `srtt_ms = 6.0`) MUST be abundant for StreamHub and MUST NOT clamp `1920x1020@60fps`
+    //    H.264-only hosts down to `4,887,500 bps`!
+    for (label, srtt_ms, tcp_active, accept_hevc) in [
+        ("unprobed LAN UDP (H264)", 0.0, false, false),
+        ("unprobed LAN UDP (HEVC ctrl -> H264 host)", 0.0, false, true),
+        ("unprobed LAN TCP cold-start (H264)", 0.0, true, false),
+        ("unprobed LAN TCP cold-start (HEVC ctrl -> H264 host)", 0.0, true, true),
+        ("Wi-Fi LAN 8ms UDP (H264)", 8.0, false, false),
+        ("Wi-Fi LAN 8ms UDP (HEVC ctrl -> H264 host)", 8.0, false, true),
+        ("clean TCP LAN 6ms (H264)", 6.0, true, false),
+        ("clean TCP LAN 6ms (HEVC ctrl -> H264 host)", 6.0, true, true),
+    ] {
+        let res = probe_link_h264_stream_hub_budget(
+            false,
+            true,
+            false,
+            srtt_ms,
+            tcp_active,
+            false,
+            1920,
+            1020,
+            60,
+            None,
+            accept_hevc,
+        );
+        assert!(
+            res.stream_hub_abundant,
+            "fb_df9c2f06 R17 regression: {label} must be abundant for StreamHub"
+        );
+        assert!(
+            res.stream_hub_h264_bps >= 10_000_000,
+            "fb_df9c2f06 R17 regression: {label} must NOT clamp 1920x1020@60fps H.264 to 4.88 Mbps, got {}",
+            res.stream_hub_h264_bps
+        );
+    }
+
+    // 2. `data_saver == true` and `OfficialRelay` MUST remain strictly non-abundant and
+    //    narrowband-protected (never receiving the 2.6x abundant ceiling or direct clarity floor).
+    let ds_lan = probe_link_h264_stream_hub_budget(
+        false, true, false, 3.0, false, true, 1920, 1020, 60, None, false,
+    );
+    assert!(!ds_lan.stream_hub_abundant, "data_saver LAN must never be abundant");
+    assert!(
+        ds_lan.stream_hub_h264_bps <= 3_700_000,
+        "data_saver 1920x1020@60fps must remain tightly capped, got {}",
+        ds_lan.stream_hub_h264_bps
+    );
+
+    let relay = probe_link_h264_stream_hub_budget(
+        true,
+        false,
+        false,
+        10.0,
+        false,
+        false,
+        1920,
+        1020,
+        60,
+        Some(12_000_000),
+        false,
+    );
+    assert!(!relay.stream_hub_abundant, "OfficialRelay must never be abundant");
+    let tight_perceptual_60 = compute_perceptual_bitrate_cap_bps(
+        1920 * 1020,
+        60,
+        VideoFrameCodec::H264AnnexB,
+        false,
+    );
+    assert_eq!(
+        relay.stream_hub_h264_bps, tight_perceptual_60,
+        "OfficialRelay must stay protected by the tight non-abundant perceptual cap"
+    );
+
+    // 3. Low-RTT EasyTier / Overlay direct `1920x1020` H.264 (`!data_saver`, non-abundant)
+    //    provides comfortable white-text PDF clarity headroom:
+    //    `>= 5.0 Mbps` @ 30fps and `>= 6.5 Mbps` @ 60fps, for both H.264 and HEVC-capable peers.
+    let floor_30 =
+        compute_low_rtt_direct_clarity_floor_bps(1920 * 1020, 30, VideoFrameCodec::H264AnnexB);
+    let floor_60 =
+        compute_low_rtt_direct_clarity_floor_bps(1920 * 1020, 60, VideoFrameCodec::H264AnnexB);
+    assert!(
+        (5_000_000..=5_600_000).contains(&floor_30),
+        "1920x1020@30fps H.264 direct clarity floor expected in 5.0..=5.6 Mbps, got {floor_30}"
+    );
+    assert!(
+        (6_500_000..=8_000_000).contains(&floor_60),
+        "1920x1020@60fps H.264 direct clarity floor expected in 6.5..=8.0 Mbps, got {floor_60}"
+    );
+
+    for (fps, min_bps, accept_hevc) in [
+        (30u32, 5_000_000u32, false),
+        (30, 5_000_000, true),
+        (60, 6_500_000, false),
+        (60, 6_500_000, true),
+    ] {
+        let ov = probe_link_h264_stream_hub_budget(
+            false,
+            false,
+            true,
+            18.0,
+            false,
+            false,
+            1920,
+            1020,
+            fps,
+            Some(12_000_000),
+            accept_hevc,
+        );
+        assert!(
+            !ov.stream_hub_abundant,
+            "non-saturated 12M overlay should stay non-abundant (clarity-floor governed)"
+        );
+        assert!(
+            ov.stream_hub_h264_bps >= min_bps,
+            "low-RTT EasyTier 1920x1020@{fps}fps H.264 (accept_hevc={accept_hevc}) must stay >= {min_bps} bps, got {}",
+            ov.stream_hub_h264_bps
+        );
+    }
+
+    // 4. Source invariant: `sync_qos_to_stream_hub_and_backend` must propagate
+    //    `qos.is_abundant_network_for_stream_hub()` rather than raw `qos.is_abundant_network()`.
+    let server_rs = include_str!("../src/server.rs");
+    let sync_pos = server_rs
+        .find("fn sync_qos_to_stream_hub_and_backend(")
+        .expect("sync_qos_to_stream_hub_and_backend definition");
+    let sync_window = &server_rs[sync_pos..(sync_pos + 2800).min(server_rs.len())];
+    assert!(
+        sync_window.contains("qos.is_abundant_network_for_stream_hub()"),
+        "fb_df9c2f06 R17 regression: sync_qos_to_stream_hub_and_backend must pass qos.is_abundant_network_for_stream_hub()"
     );
 }

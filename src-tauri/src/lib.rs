@@ -3838,6 +3838,19 @@ fn run_gui_app() {
                     commands::try_auto_restore_agent_hosting(&st);
                 }
             }
+            // Spawn the 6s OTA boot health confirmation BEFORE blocking synchronous WebView2
+            // window creation (`try_build_main_window_once`). On slower 8 GiB Windows laptops
+            // after OTA, elevated WebView2 cold-start can take 15-25s; spawning here lets a
+            // healthy core process confirm boot at +6s while still catching real startup
+            // crashes/panics within the first 6s before `confirm_app_boot_healthy` runs
+            // (`crash_ec407d25`).
+            #[cfg(not(mobile))]
+            {
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                    kuku_remote_backend::ota_rollback::confirm_app_boot_healthy(&health_data_dir);
+                });
+            }
             #[cfg(not(mobile))]
             if !cli_loginwindow_agent
                 && !kuku_remote::portable::is_portable_mode()
@@ -4033,13 +4046,6 @@ fn run_gui_app() {
                     }
                 }
             });
-            #[cfg(not(mobile))]
-            {
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
-                    kuku_remote_backend::ota_rollback::confirm_app_boot_healthy(&health_data_dir);
-                });
-            }
             Ok(())
         });
 

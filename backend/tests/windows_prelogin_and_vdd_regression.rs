@@ -328,3 +328,92 @@ fn fb_a780dd4a_win11_2612_canonical_xml_zero_duplicate_60hz_and_2412_fallback() 
         "fb_a780dd4a regression: win_vdd.rs must probe GETASSIGNEDGPU / GETIDDCXFEATURES when usable_mtt_adapters==0"
     );
 }
+
+#[test]
+fn crash_ec407d25_ota_boot_guard_early_health_confirm_30s_win_grace_and_marker_cleanup() {
+    use kuku_remote_backend::ota_rollback::{
+        WINDOWS_BOOT_GUARD_GRACE_MS, clear_crash_guard_active_marker_for_pid,
+    };
+
+    // 1. Windows boot-guard grace window must be >= 30s to survive slow elevated WebView2 cold-start.
+    const {
+        assert!(WINDOWS_BOOT_GUARD_GRACE_MS >= 30_000);
+    }
+
+    // 2. Desktop setup() must spawn confirm_app_boot_healthy BEFORE synchronous try_build_main_window_once.
+    let root = repo_root();
+    let tauri_lib =
+        fs::read_to_string(root.join("kuku-remote/src-tauri/src/lib.rs")).expect("read src-tauri/src/lib.rs");
+    let setup_anchor = "commands::try_auto_restore_agent_hosting(&st);";
+    let setup_start = tauri_lib
+        .find(setup_anchor)
+        .expect("setup() must contain commands::try_auto_restore_agent_hosting(&st);");
+    let setup_tail = &tauri_lib[setup_start..];
+    let confirm_pos = setup_tail
+        .find("kuku_remote_backend::ota_rollback::confirm_app_boot_healthy(&health_data_dir)")
+        .expect("setup() must spawn confirm_app_boot_healthy(&health_data_dir)");
+    let build_win_pos = setup_tail
+        .find("try_build_main_window_once(app, show_main, None)")
+        .expect("setup() must call try_build_main_window_once(app, show_main, None)");
+    assert!(
+        confirm_pos < build_win_pos,
+        "crash_ec407d25 regression: confirm_app_boot_healthy spawn (offset {confirm_pos}) must precede synchronous try_build_main_window_once (offset {build_win_pos})"
+    );
+
+    // 3. ota_rollback.rs must wire WINDOWS_BOOT_GUARD_GRACE_MS on Windows and clear
+    //    crash_guard/active_<pid>.json immediately before every terminate_pid_best_effort(pid) call.
+    let ota_rb = fs::read_to_string(root.join("kuku-remote/backend/src/ota_rollback.rs"))
+        .expect("read ota_rollback.rs");
+    assert!(
+        ota_rb.contains("#[cfg(target_os = \"windows\")]\npub const BOOT_GUARD_GRACE_MS: u64 = WINDOWS_BOOT_GUARD_GRACE_MS;"),
+        "crash_ec407d25 regression: Windows BOOT_GUARD_GRACE_MS must bind to WINDOWS_BOOT_GUARD_GRACE_MS"
+    );
+    assert!(
+        ota_rb.contains("active_{pid}.json") && ota_rb.contains("\"crash_guard\""),
+        "crash_ec407d25 regression: ota_rollback.rs must clear crash_guard/active_{{pid}}.json"
+    );
+    let guard_fn_start = ota_rb
+        .find("pub fn run_ota_boot_guard_with_timeouts(")
+        .expect("run_ota_boot_guard_with_timeouts must exist");
+    let guard_fn_tail = &ota_rb[guard_fn_start..];
+    let guard_fn_end = guard_fn_tail
+        .find("mod tests")
+        .unwrap_or(guard_fn_tail.len());
+    let guard_body = &guard_fn_tail[..guard_fn_end];
+    let term_calls: Vec<usize> = guard_body
+        .match_indices("terminate_pid_best_effort(pid);")
+        .map(|(i, _)| i)
+        .collect();
+    assert!(
+        term_calls.len() >= 2,
+        "expected Strike 1 and Strike 2 terminate_pid_best_effort(pid) call sites, found {}",
+        term_calls.len()
+    );
+    for idx in term_calls {
+        let preceding = &guard_body[idx.saturating_sub(120)..idx];
+        assert!(
+            preceding.contains("clear_crash_guard_active_marker_for_pid(data_dir, pid);"),
+            "crash_ec407d25 regression: every terminate_pid_best_effort(pid) in --ota-boot-guard must clear active_<pid>.json first"
+        );
+    }
+
+    // 4. Functional smoke check of public helper
+    let tmp = std::env::temp_dir().join(format!(
+        "kuku-ec407d25-marker-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let crash_dir = tmp.join("crash_guard");
+    fs::create_dir_all(&crash_dir).unwrap();
+    let target = crash_dir.join("active_7777.json");
+    let sibling = crash_dir.join("active_8888.json");
+    fs::write(&target, b"{}").unwrap();
+    fs::write(&sibling, b"{}").unwrap();
+    clear_crash_guard_active_marker_for_pid(&tmp, 7777);
+    assert!(!target.exists());
+    assert!(sibling.is_file());
+    let _ = fs::remove_dir_all(&tmp);
+}

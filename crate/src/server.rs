@@ -4940,7 +4940,7 @@ const ABUNDANT_RELAX_HOLD: Duration = Duration::from_secs(8);
 /// - On verified abundant networks (`abundant_network = true`), relaxes the ceiling by `2.6x`
 ///   (up to `100 Mbps`) to trade spare bandwidth for ultra-low latency and maximum fidelity.
 #[inline]
-pub(crate) fn compute_perceptual_bitrate_cap_bps(
+pub fn compute_perceptual_bitrate_cap_bps(
     coded_pixels: u64,
     fps: u32,
     codec: VideoFrameCodec,
@@ -4961,22 +4961,25 @@ pub(crate) fn compute_perceptual_bitrate_cap_bps(
 }
 
 /// Minimum perceptual bitrate ceiling floor for `>= 1080p`-class displays on verified low-RTT
-/// (`< 45ms`), uncongested `WanP2pDirect` / Overlay (EasyTier / Tailscale / ZeroTier) sessions
-/// (`!data_saver`, `!relay`) so desktop text stays crisp (`~4.3–4.5 Mbps` H.264 / `~3.0–3.15 Mbps`
-/// HEVC at `1920x1020`–`1920x1080`) even when FPS temporarily runs at `20–30 FPS` (`fb_df9c2f06`).
+/// (`< 45ms`), uncongested `LanDirect` / `WanP2pDirect` / Overlay (EasyTier / Tailscale /
+/// ZeroTier) sessions (`!data_saver`, `!relay`) so desktop text stays crisp (`~5.1–5.4 Mbps`
+/// at `30 FPS` and `~7.2–7.6 Mbps` at `60 FPS` H.264 for `1920x1020`–`1920x1080`) instead of
+/// smearing white text PDFs (`fb_df9c2f06`).
 /// Note: callers still bound the output by BBR `raw_bps`, so tight links are never overshot.
 #[inline]
-pub(crate) fn compute_low_rtt_direct_clarity_floor_bps(
+pub fn compute_low_rtt_direct_clarity_floor_bps(
     coded_pixels: u64,
+    fps: u32,
     codec: VideoFrameCodec,
 ) -> u32 {
     if coded_pixels < 1_500_000 {
         return 0;
     }
     let area_vs_1080 = (coded_pixels as f64) / (1920.0 * 1080.0);
+    let fps_scale = (f64::from(fps.clamp(30, 144)) / 60.0).powf(0.50);
     let codec_factor = codec.efficiency_factor_vs_h264().clamp(0.58, 1.40);
-    ((4_500_000.0 * area_vs_1080.powf(0.85) * codec_factor).round() as u32)
-        .clamp(2_200_000, 12_000_000)
+    ((7_600_000.0 * area_vs_1080.powf(0.85) * fps_scale * codec_factor).round() as u32)
+        .clamp(2_200_000, 18_000_000)
 }
 
 /// Scales and caps a target bitrate using `(resolution, fps, codec)` perceptual budgets:
@@ -5379,6 +5382,94 @@ pub fn compute_overlay_cold_start_initial_bitrates(
         ov.target_h264_bitrate_bps(false, false, false),
         ov.target_h264_bitrate_bps(false, false, true),
     )
+}
+
+/// End-to-end probe result of `VideoQosController` + `SharedStreamHub` auto-bitrate scaling for an
+/// H.264-only host (`fb_df9c2f06` regression coverage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkH264StreamHubProbeResult {
+    pub stream_hub_abundant: bool,
+    pub qos_target_bps: u32,
+    pub stream_hub_h264_bps: u32,
+}
+
+/// Evaluates `VideoQosController::is_abundant_network_for_stream_hub()`,
+/// `VideoQosController::target_h264_bitrate_bps_for_mode()`, and `SharedStreamHub`'s
+/// `scale_auto_bps_for_codec` pipeline for an H.264-only host (`VideoFrameCodec::H264AnnexB`).
+#[allow(clippy::too_many_arguments)]
+pub fn probe_link_h264_stream_hub_budget(
+    is_relay: bool,
+    is_lan: bool,
+    is_overlay_peer: bool,
+    srtt_ms: f64,
+    tcp_video_active: bool,
+    data_saver: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
+    live_target_bps: Option<u32>,
+    client_accepts_hevc: bool,
+) -> LinkH264StreamHubProbeResult {
+    let mut qos = VideoQosController::new_for_link(is_relay);
+    let profile = if is_relay {
+        QosLinkProfile::OfficialRelay
+    } else if is_lan {
+        QosLinkProfile::LanDirect
+    } else {
+        QosLinkProfile::WanP2pDirect
+    };
+    qos.set_link_profile(profile);
+    qos.set_overlay_peer(is_overlay_peer);
+    qos.set_h264_mode(true);
+    qos.set_fps_cap(fps);
+    qos.update_source_resolution(width, height);
+    qos.set_data_saver(Some(data_saver));
+    qos.set_tcp_video_active(tcp_video_active);
+    if srtt_ms > 0.0 {
+        qos.peer_supports_ack = true;
+        qos.ack_count = 8;
+        qos.srtt_ms = srtt_ms;
+        qos.srtt_fast_ms = srtt_ms;
+    }
+    if let Some(tbps) = live_target_bps {
+        qos.has_live_rate_control = true;
+        qos.target_bps = f64::from(tbps);
+    }
+    let stream_hub_abundant = qos.is_abundant_network_for_stream_hub();
+    let qos_target_bps =
+        qos.target_h264_bitrate_bps_for_mode(is_relay, is_lan, client_accepts_hevc, false);
+    let coded_px = u64::from(width.max(640)) * u64::from(height.max(360));
+    let scaled = compute_codec_scaled_bitrate_bps(
+        qos_target_bps,
+        VideoFrameCodec::H264AnnexB,
+        coded_px,
+        fps,
+        data_saver,
+        stream_hub_abundant,
+        client_accepts_hevc,
+    );
+    let stream_hub_h264_bps = if !is_relay && !data_saver && !stream_hub_abundant {
+        let eff_bps_for_floor = if client_accepts_hevc {
+            (f64::from(qos_target_bps) / VideoFrameCodec::HevcAnnexB.efficiency_factor_vs_h264())
+                .round()
+                .clamp(180_000.0, 100_000_000.0) as u32
+        } else {
+            qos_target_bps
+        };
+        let clarity_floor = compute_low_rtt_direct_clarity_floor_bps(
+            coded_px,
+            fps,
+            VideoFrameCodec::H264AnnexB,
+        );
+        scaled.max(eff_bps_for_floor.min(clarity_floor))
+    } else {
+        scaled
+    };
+    LinkH264StreamHubProbeResult {
+        stream_hub_abundant,
+        qos_target_bps,
+        stream_hub_h264_bps,
+    }
 }
 
 struct SharedStreamHub {
@@ -6320,28 +6411,26 @@ impl SharedStreamHub {
         decode_overload: bool,
         is_abundant_network: bool,
     ) {
-        if let Ok(mut guard) = self.targets.lock()
-            && let Some(st) = guard.get_mut(target_id)
-        {
-            let slot_prefix = format!("{session_id}#slot");
-            if is_relay {
-                st.subscriber_is_relay.insert(session_id.to_owned());
-            } else {
-                st.subscriber_is_relay
-                    .retain(|k| k != session_id && !k.starts_with(&slot_prefix));
-            }
-            if decode_overload {
-                st.subscriber_decode_overload.insert(session_id.to_owned());
-            } else {
-                st.subscriber_decode_overload
-                    .retain(|k| k != session_id && !k.starts_with(&slot_prefix));
-            }
-            if is_abundant_network {
-                st.subscriber_abundant_network.insert(session_id.to_owned());
-            } else {
-                st.subscriber_abundant_network
-                    .retain(|k| k != session_id && !k.starts_with(&slot_prefix));
-            }
+        let mut guard = self.targets.lock().unwrap_or_else(|e| e.into_inner());
+        let st = guard.entry(target_id.to_owned()).or_default();
+        let slot_prefix = format!("{session_id}#slot");
+        if is_relay {
+            st.subscriber_is_relay.insert(session_id.to_owned());
+        } else {
+            st.subscriber_is_relay
+                .retain(|k| k != session_id && !k.starts_with(&slot_prefix));
+        }
+        if decode_overload {
+            st.subscriber_decode_overload.insert(session_id.to_owned());
+        } else {
+            st.subscriber_decode_overload
+                .retain(|k| k != session_id && !k.starts_with(&slot_prefix));
+        }
+        if is_abundant_network {
+            st.subscriber_abundant_network.insert(session_id.to_owned());
+        } else {
+            st.subscriber_abundant_network
+                .retain(|k| k != session_id && !k.starts_with(&slot_prefix));
         }
     }
 
@@ -7134,8 +7223,11 @@ impl SharedStreamHub {
                                     } else {
                                         bps
                                     };
-                                    let clarity_floor =
-                                        compute_low_rtt_direct_clarity_floor_bps(coded_px, codec);
+                                    let clarity_floor = compute_low_rtt_direct_clarity_floor_bps(
+                                        coded_px,
+                                        step_fps,
+                                        codec,
+                                    );
                                     scaled.max(eff_bps_for_floor.min(clarity_floor))
                                 } else {
                                     scaled
@@ -15882,7 +15974,7 @@ fn sync_qos_to_stream_hub_and_backend(
         target_id,
         eff_is_relay,
         qos.is_decode_overloaded(),
-        qos.is_abundant_network(),
+        qos.is_abundant_network_for_stream_hub(),
     );
     let (
         eff_hub_max_h,
@@ -23351,14 +23443,16 @@ impl VideoQosController {
             || self.tcp_demoted
             || self.congested_streak > 0
             || self.mild_overuse_streak > 0
+            || self.congestion_scale < 0.95
             || self.last_queue_delay_ms >= 12.0
             || self.last_render_bloat_ms >= 25.0
+            || self.fec.is_active()
         {
             return false;
         }
         let is_lan_or_overlay = profile == QosLinkProfile::LanDirect || self.is_overlay_peer;
         let cold_start_bootstrap = is_lan_or_overlay && self.ack_count == 0;
-        let tcp_ok = !self.tcp_video_active || cold_start_bootstrap;
+        let tcp_ok = !self.tcp_video_active || cold_start_bootstrap || is_lan_or_overlay;
         let ack_ok = self.peer_supports_ack || cold_start_bootstrap;
         let rtt_ok = if cold_start_bootstrap {
             self.srtt_ms < 45.0
@@ -23418,9 +23512,72 @@ impl VideoQosController {
         }
     }
 
+    #[cfg(test)]
     pub fn is_abundant_network(&self) -> bool {
         let user_cap = self.effective_user_bitrate_cap_bps_for_profile(self.link_profile);
         self.is_abundant_network_for_profile(self.link_profile, user_cap)
+    }
+
+    /// Returns `true` when `SharedStreamHub` and `target_h264_bitrate_bps_for_mode` should apply
+    /// the relaxed `2.6x` abundant perceptual ceiling instead of the narrowband WAN/Relay cap.
+    ///
+    /// Extends [`Self::is_abundant_network_for_profile`] to include:
+    /// - Unprobed Direct LAN cold-start (`srtt_ms == 0.0`, including initial TCP leg before UDP
+    ///   pinhole completes at `SubscribeStream`), preventing `4.88 Mbps` encoder init starvation;
+    /// - Clean Wi-Fi Direct LAN (`srtt_ms <= 15.0`) and clean TCP Direct LAN (`tcp_video_active`,
+    ///   `srtt_ms <= 15.0`, zero active loss/congestion, `congestion_scale >= 0.95`), while
+    ///   `unthrottled_fast_link` stays strictly `< 5ms` UDP-only so BBR `target_bps` still governs
+    ///   Wi-Fi / TCP rate (`fb_df9c2f06`);
+    /// - Unprobed `PrivateCloudRelay` cold-start parity.
+    ///
+    /// `OfficialRelay`, `data_saver == true`, user bitrate caps, active loss/congestion, and
+    /// non-abundant `WanP2pDirect` strictly return `false`.
+    fn is_abundant_network_for_stream_hub_for_profile(
+        &self,
+        profile: QosLinkProfile,
+        user_cap: Option<u32>,
+    ) -> bool {
+        if self.is_abundant_network_for_profile(profile, user_cap) {
+            return true;
+        }
+        if self.data_saver
+            || user_cap.is_some()
+            || self.in_active_congestion
+            || self.congested_streak > 0
+            || self.mild_overuse_streak > 0
+            || self.congestion_scale < 0.95
+            || self.last_queue_delay_ms >= 12.0
+            || self.last_render_bloat_ms >= 25.0
+            || self.fec.is_active()
+        {
+            return false;
+        }
+        match profile {
+            QosLinkProfile::LanDirect => {
+                let rtt_ok = self.srtt_ms >= 0.0 && self.srtt_ms <= 15.0;
+                let bw_ok = !self.has_saturated_btl_bw || self.btl_bw_bps >= 25_000_000.0;
+                let tcp_clean = !self.tcp_demoted
+                    || (!self.in_slow_start
+                        && self.srtt_ms > 0.0
+                        && self.srtt_ms <= 15.0
+                        && self.last_queue_delay_ms < 8.0);
+                rtt_ok && bw_ok && tcp_clean
+            }
+            QosLinkProfile::PrivateCloudRelay => {
+                !self.peer_supports_ack
+                    && !self.has_live_rate_control
+                    && !self.in_slow_start
+                    && !self.tcp_demoted
+                    && !self.tcp_video_active
+                    && self.srtt_ms == 0.0
+            }
+            QosLinkProfile::WanP2pDirect | QosLinkProfile::OfficialRelay => false,
+        }
+    }
+
+    pub fn is_abundant_network_for_stream_hub(&self) -> bool {
+        let user_cap = self.effective_user_bitrate_cap_bps_for_profile(self.link_profile);
+        self.is_abundant_network_for_stream_hub_for_profile(self.link_profile, user_cap)
     }
 
     fn initial_auto_bps_for_profile_with_override(
@@ -26343,20 +26500,8 @@ impl VideoQosController {
         let allow_low_floor =
             is_auto || self.data_saver || (is_smooth && self.in_active_congestion);
         let min_floor = if allow_low_floor { 220_000 } else { 3_000_000 };
-        let abundant_net = self.is_abundant_network_for_profile(eff_profile, user_cap);
-        let unprobed_fast_bootstrap = !self.data_saver
-            && user_cap.is_none()
-            && !self.peer_supports_ack
-            && !self.has_live_rate_control
-            && !self.in_slow_start
-            && !self.tcp_demoted
-            && !self.tcp_video_active
-            && self.srtt_ms == 0.0
-            && matches!(
-                eff_profile,
-                QosLinkProfile::LanDirect | QosLinkProfile::PrivateCloudRelay
-            );
-        let eff_abundant = abundant_net || unprobed_fast_bootstrap;
+        let eff_abundant =
+            self.is_abundant_network_for_stream_hub_for_profile(eff_profile, user_cap);
         let low_rtt_direct_clarity =
             !eff_abundant && self.is_low_rtt_direct_clarity_eligible(eff_profile, user_cap);
         let has_known_source = self.source_width > 0 && self.source_height > 0;
@@ -26387,6 +26532,7 @@ impl VideoQosController {
                 if low_rtt_direct_clarity {
                     let clarity_floor = compute_low_rtt_direct_clarity_floor_bps(
                         coded_px,
+                        eff_fps,
                         VideoFrameCodec::HevcAnnexB,
                     );
                     scaled = scaled.max(raw_bps.min(clarity_floor));
@@ -26432,6 +26578,7 @@ impl VideoQosController {
             if low_rtt_direct_clarity {
                 eff_cap = eff_cap.max(compute_low_rtt_direct_clarity_floor_bps(
                     coded_px,
+                    eff_fps,
                     VideoFrameCodec::H264AnnexB,
                 ));
             }
@@ -41420,6 +41567,87 @@ mod tests {
         assert!(
             !handle.is_active(),
             "apply_host_writer_udp_demotion MUST unconditionally clear rx_confirmed"
+        );
+    }
+
+    #[test]
+    fn fb_df9c2f06_lan_direct_abundant_stream_hub_and_clarity_floor_guards() {
+        // 1. Unprobed Direct LAN cold-start (both UDP and initial TCP before UDP pinhole)
+        //    must be abundant for StreamHub and never clamp 1920x1020@60fps to 4,887,500 bps.
+        for tcp_active in [false, true] {
+            let mut lan = VideoQosController::new_for_link(false);
+            lan.set_link_profile(QosLinkProfile::LanDirect);
+            lan.set_h264_mode(true);
+            lan.set_fps_cap(60);
+            lan.update_source_resolution(1920, 1020);
+            lan.set_tcp_video_active(tcp_active);
+            assert!(
+                lan.is_abundant_network_for_stream_hub(),
+                "unprobed LanDirect (tcp_active={tcp_active}) must be abundant for StreamHub"
+            );
+            let h264_bps = lan.target_h264_bitrate_bps_for_mode(false, true, false, false);
+            assert!(
+                h264_bps >= 12_000_000,
+                "unprobed LanDirect (tcp_active={tcp_active}) must stay >= 12 Mbps, got {h264_bps}"
+            );
+        }
+
+        // 2. Clean Wi-Fi LanDirect (8ms, 15ms) and clean TCP LanDirect (6ms) are abundant for
+        //    StreamHub, while high-RTT (>15ms), FEC-active loss, congestion_scale < 0.95,
+        //    data_saver, OfficialRelay, and non-abundant WanP2pDirect are strictly non-abundant.
+        let mut wifi = VideoQosController::new_for_link(false);
+        wifi.set_link_profile(QosLinkProfile::LanDirect);
+        wifi.set_h264_mode(true);
+        wifi.set_fps_cap(60);
+        wifi.update_source_resolution(1920, 1020);
+        wifi.srtt_ms = 8.0;
+        assert!(wifi.is_abundant_network_for_stream_hub());
+        wifi.srtt_ms = 15.0;
+        assert!(wifi.is_abundant_network_for_stream_hub());
+        wifi.set_tcp_video_active(true);
+        wifi.srtt_ms = 6.0;
+        assert!(wifi.is_abundant_network_for_stream_hub());
+
+        // Active packet loss (FEC active) or congestion disables StreamHub abundant mode.
+        wifi.fec.on_packet_loss(false);
+        assert!(
+            !wifi.is_abundant_network_for_stream_hub(),
+            "active FEC packet loss must disable LanDirect StreamHub abundant mode"
+        );
+        wifi.fec.reset();
+        wifi.congestion_scale = 0.80;
+        assert!(!wifi.is_abundant_network_for_stream_hub());
+        wifi.congestion_scale = 1.0;
+        wifi.srtt_ms = 20.0;
+        assert!(
+            !wifi.is_abundant_network_for_stream_hub(),
+            "20ms routed pseudo-LAN must stay non-abundant"
+        );
+        wifi.srtt_ms = 6.0;
+        wifi.set_data_saver(Some(true));
+        assert!(!wifi.is_abundant_network_for_stream_hub());
+
+        let mut relay = VideoQosController::new_for_link(true);
+        relay.set_link_profile(QosLinkProfile::OfficialRelay);
+        assert!(!relay.is_abundant_network_for_stream_hub());
+
+        // 3. FPS-aware clarity floor gives >= 5.0 Mbps @ 30fps and >= 6.5 Mbps @ 60fps for
+        //    1920x1020 H.264 while returning 0 below 1080p-class.
+        let floor_30 =
+            compute_low_rtt_direct_clarity_floor_bps(1920 * 1020, 30, VideoFrameCodec::H264AnnexB);
+        let floor_60 =
+            compute_low_rtt_direct_clarity_floor_bps(1920 * 1020, 60, VideoFrameCodec::H264AnnexB);
+        assert!(
+            (5_000_000..=5_600_000).contains(&floor_30),
+            "1920x1020@30fps H.264 clarity floor expected in 5.0..=5.6 Mbps, got {floor_30}"
+        );
+        assert!(
+            (6_500_000..=8_000_000).contains(&floor_60),
+            "1920x1020@60fps H.264 clarity floor expected in 6.5..=8.0 Mbps, got {floor_60}"
+        );
+        assert_eq!(
+            compute_low_rtt_direct_clarity_floor_bps(1280 * 720, 60, VideoFrameCodec::H264AnnexB),
+            0
         );
     }
 }
