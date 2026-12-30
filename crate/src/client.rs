@@ -2978,6 +2978,8 @@ pub struct KrpRemoteClient {
     last_reliable_hover_sync_ms: AtomicU64,
     last_mirrored_video_ack_ms: AtomicU64,
     frames_since_mirrored_ack: AtomicU32,
+    last_viewer_video_ack_ms: AtomicU64,
+    last_transport_fallback_ack_ms: AtomicU64,
     udp_circuit_breaker: crate::p2p::subtransport::UdpEpochCircuitBreaker,
     pending_trailing_hover: Mutex<Option<(u64, Vec<u8>)>>,
     tcp_video_frames_rx: AtomicU64,
@@ -3048,8 +3050,39 @@ struct ActiveAttachedTerminal {
     last_offset: u64,
 }
 
-const CLIENT_UDP_ROUND1_COOLDOWN_MS: u64 = 30_000;
+const CLIENT_UDP_ROUND1_COOLDOWN_MS: u64 =
+    crate::p2p::subtransport::UDP_DEMOTE_STRIKE1_COOLDOWN_MS;
 const CLIENT_UDP_HEALTHY_RESET_MS: u64 = 60_000;
+/// Duration without a frontend `send_video_ack()` call before the client transport emits a
+/// throttled fallback `OP_VIDEO_ACK` on incoming UDP video frames (`fb_7b04c0e6`).
+pub const VIEWER_ACK_STALL_FALLBACK_THRESHOLD_MS: u64 = 1_200;
+/// Minimum interval (`250ms`) between transport-level fallback `OP_VIDEO_ACK` packets during a
+/// transient frontend decoder stall (`fb_7b04c0e6`).
+pub const TRANSPORT_FALLBACK_ACK_INTERVAL_MS: u64 = 250;
+/// Synthetic `render_delay_ms` (`250ms`) reported on transport-level fallback `OP_VIDEO_ACK`s so
+/// Host QoS sees client decoder pressure without falsely demoting a healthy UDP link.
+pub const TRANSPORT_FALLBACK_ACK_DECODE_MS: u16 = 250;
+
+/// Decides whether `ingest_inbound_video_packet` should emit a throttled transport-level fallback
+/// `OP_VIDEO_ACK` while the frontend decoder is transiently stalled (`>= 1200ms` without calling
+/// `send_video_ack()` after having already decoded Frame-0) on an active UDP video stream.
+#[inline]
+pub fn should_emit_transport_fallback_video_ack(
+    via_udp_or_udp_active: bool,
+    viewer_sends_acks: bool,
+    last_viewer_ack_ms: u64,
+    last_fallback_ack_ms: u64,
+    now_ms: u64,
+) -> bool {
+    if !via_udp_or_udp_active || !viewer_sends_acks || last_viewer_ack_ms == 0 {
+        return false;
+    }
+    if now_ms.saturating_sub(last_viewer_ack_ms) < VIEWER_ACK_STALL_FALLBACK_THRESHOLD_MS {
+        return false;
+    }
+    last_fallback_ack_ms == 0
+        || now_ms.saturating_sub(last_fallback_ack_ms) >= TRANSPORT_FALLBACK_ACK_INTERVAL_MS
+}
 
 #[allow(clippy::too_many_arguments)]
 fn format_session_media_diag_summary(
@@ -5756,6 +5789,8 @@ impl KrpRemoteClient {
             last_reliable_hover_sync_ms: AtomicU64::new(0),
             last_mirrored_video_ack_ms: AtomicU64::new(0),
             frames_since_mirrored_ack: AtomicU32::new(0),
+            last_viewer_video_ack_ms: AtomicU64::new(0),
+            last_transport_fallback_ack_ms: AtomicU64::new(0),
             udp_circuit_breaker: crate::p2p::subtransport::UdpEpochCircuitBreaker::new(
                 crate::p2p::env::NetworkEnvManager::global().current_epoch(),
             ),
@@ -6843,7 +6878,8 @@ impl KrpRemoteClient {
                                 loss_pli_streak.store(0, Ordering::Relaxed);
                             }
                             if let Some(full_pkt) = outcome.completed_frame {
-                                let did_progress = ingest_inbound_video_packet(&cli_udp, &full_pkt);
+                                let did_progress =
+                                    ingest_inbound_video_packet(&cli_udp, &full_pkt, true);
                                 if did_progress {
                                     if is_authenticated_udp
                                         && cli_udp.udp_demote_round.load(Ordering::Relaxed) >= 1
@@ -7373,7 +7409,7 @@ impl KrpRemoteClient {
                                         && plain.first() == Some(&OP_VIDEO_FRAME)
                                     {
                                         cli_media.record_reliable_stream_video_frame();
-                                        ingest_inbound_video_packet(&cli_media, plain);
+                                        ingest_inbound_video_packet(&cli_media, plain, false);
                                     }
                                 }
                                 _ => {}
@@ -7537,7 +7573,7 @@ impl KrpRemoteClient {
                                     && plain.first() == Some(&OP_VIDEO_FRAME)
                                 {
                                     cli_media.record_reliable_stream_video_frame();
-                                    ingest_inbound_video_packet(&cli_media, plain);
+                                    ingest_inbound_video_packet(&cli_media, plain, false);
                                 }
                             }
                             _ => {}
@@ -7901,7 +7937,7 @@ impl KrpRemoteClient {
                                 ingest_inbound_audio_packet(&client_reader, bin);
                             } else if bin.first() == Some(&OP_VIDEO_FRAME) {
                                 client_reader.record_reliable_stream_video_frame();
-                                ingest_inbound_video_packet(&client_reader, bin);
+                                ingest_inbound_video_packet(&client_reader, bin, false);
                             } else if bin.first() == Some(&kuku_proto::OP_EXT_ENVELOPE) {
                                 if !frame_is_full_aead {
                                     client_reader.connected.store(false, Ordering::SeqCst);
@@ -7991,8 +8027,11 @@ impl KrpRemoteClient {
                                                 .as_millis()
                                                 .max(1)
                                                 as u64;
-                                            let cooldown_ms =
-                                                if tripped { 300_000 } else { 30_000 };
+                                            let cooldown_ms = if tripped {
+                                                300_000
+                                            } else {
+                                                CLIENT_UDP_ROUND1_COOLDOWN_MS
+                                            };
                                             client_reader
                                                 .udp_demote_breaker_epoch
                                                 .store(cur_ep, Ordering::Relaxed);
@@ -9684,11 +9723,14 @@ impl KrpRemoteClient {
         if !self.is_connected() {
             return Err("remote peer disconnected".into());
         }
+        let now_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
         // Only mark the viewer as actively emitting real post-decode ACKs once it acknowledges
         // an actual decoded frame (`acked_seq > 0` without `REQUEST_KEYFRAME`). Pure PLI requests
         // sent before the first frame decodes must not silence fallback socket-level ACKs.
         if ack.acked_seq > 0 && !ack.requests_keyframe() {
             self.viewer_sends_acks.store(true, Ordering::Relaxed);
+            self.last_viewer_video_ack_ms
+                .store(now_ms, Ordering::Relaxed);
         }
         let sample_tenths = ack.render_delay_ms.saturating_mul(10);
         let prev_tenths = self.decode_tenths_ms.load(Ordering::Relaxed);
@@ -9700,12 +9742,15 @@ impl KrpRemoteClient {
         };
         self.decode_tenths_ms
             .store(smoothed_tenths, Ordering::Relaxed);
+        self.send_video_ack_internal(ack, now_ms)
+    }
+
+    fn send_video_ack_internal(&self, ack: VideoFrameAck, now_ms: u64) -> Result<(), String> {
         let enriched = self.enrich_ack(ack);
         let raw = enriched.encode_auto();
         let is_keyframe_ack = ack.requests_keyframe()
             || (ack.acked_seq > 0 && ack.acked_seq == self.frames.last_h264_keyframe_seq());
         let sent_udp = self.try_send_udp_ctrl_now(&raw);
-        let now_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
         let last_mirrored = self.last_mirrored_video_ack_ms.load(Ordering::Relaxed);
         let frames_since = self.frames_since_mirrored_ack.fetch_add(1, Ordering::Relaxed) + 1;
         let should_mirror = crate::p2p::subtransport::should_mirror_periodic_video_ack_to_reliable(
@@ -11087,6 +11132,11 @@ impl KrpRemoteClient {
         }
         if prev.viewer_sends_acks.load(Ordering::Relaxed) {
             self.viewer_sends_acks.store(true, Ordering::Relaxed);
+            if prev.last_viewer_video_ack_ms.load(Ordering::Relaxed) > 0 {
+                let now_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
+                self.last_viewer_video_ack_ms
+                    .store(now_ms, Ordering::Relaxed);
+            }
         }
         let prev_clip_opt = prev.pushed_clipboard.read().ok().map(|g| g.clone());
         if let Some(clip) = prev_clip_opt
@@ -12148,7 +12198,7 @@ impl KrpRemoteClient {
                                         loss_pli_streak = 0;
                                     }
                                     if let Some(full_pkt) = outcome.completed_frame {
-                                        if ingest_inbound_video_packet(&cli_udp, &full_pkt) {
+                                        if ingest_inbound_video_packet(&cli_udp, &full_pkt, true) {
                                             no_progress_streak = 0;
                                             first_no_progress_at = None;
                                             if !outcome.loss_detected
@@ -12408,7 +12458,7 @@ impl KrpRemoteClient {
                                     && plain.first() == Some(&OP_VIDEO_FRAME)
                                 {
                                     cli_media.record_reliable_stream_video_frame();
-                                    ingest_inbound_video_packet(&cli_media, plain);
+                                    ingest_inbound_video_packet(&cli_media, plain, false);
                                 }
                             }
                             _ => {}
@@ -15654,7 +15704,7 @@ fn ws_stream_peer_addr(stream: &crate::ws::WsStream) -> Option<std::net::SocketA
     stream.peer_addr()
 }
 
-fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) -> bool {
+fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8], via_udp: bool) -> bool {
     let t_dec = Instant::now();
     client.record_inbound_arrival(bin.len(), t_dec);
     let Ok((hdr, hybrid_opt, body)) = VideoFrameHeader::decode_packet_with_hybrid(bin) else {
@@ -15752,8 +15802,13 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) -> bool {
                     && !client
                         .frames
                         .has_pending_h264_gap_after(client.frames.last_delivered_h264_seq())));
-        // Only emit fallback socket-level ACKs if no WebCodecs viewer (`frame_ws`) is actively
-        // sending real post-decode ACKs (prevents premature 0ms ACKs from masking render backlog!).
+        // Only emit immediate 0ms socket-level ACKs if no WebCodecs viewer (`frame_ws`) has
+        // started sending real post-decode ACKs yet. Once `viewer_sends_acks == true`, if the
+        // frontend decoder momentarily stalls (`>= 1200ms` without calling `send_video_ack()`,
+        // e.g. resolution/SPS reconfigure or iOS 16.4 error recovery) while complete UDP frames
+        // keep arriving, emit a throttled (`>= 250ms`) transport-level fallback `OP_VIDEO_ACK`
+        // with synthetic `render_delay_ms = 250` (WITHOUT overwriting `last_viewer_video_ack_ms`)
+        // so Host QoS sees decoder pressure without falsely demoting a healthy UDP link!
         if !client.viewer_sends_acks.load(Ordering::Relaxed) && hdr.seq > 0 {
             let dec_tenths = (t_dec.elapsed().as_micros() / 100).min(u16::MAX as u128) as u16;
             client.decode_tenths_ms.store(dec_tenths, Ordering::Relaxed);
@@ -15766,6 +15821,37 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) -> bool {
             let raw = ack.encode_auto();
             if !client.try_send_udp_ctrl_now(&raw) || hdr.keyframe {
                 let _ = client.high_tx.send(OutboundItem::Binary(raw));
+            }
+        } else if stored && hdr.seq > 0 {
+            let now_ms = client.session_started_at.elapsed().as_millis().max(1) as u64;
+            let last_viewer_ms = client.last_viewer_video_ack_ms.load(Ordering::Relaxed);
+            let last_fallback_ms = client.last_transport_fallback_ack_ms.load(Ordering::Relaxed);
+            let udp_path = via_udp || client.udp_active.load(Ordering::Relaxed);
+            if should_emit_transport_fallback_video_ack(
+                udp_path,
+                true,
+                last_viewer_ms,
+                last_fallback_ms,
+                now_ms,
+            ) && client
+                .last_transport_fallback_ack_ms
+                .compare_exchange(
+                    last_fallback_ms,
+                    now_ms,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                let _ = client.send_video_ack_internal(
+                    VideoFrameAck {
+                        acked_seq: hdr.seq,
+                        flags: 0,
+                        render_delay_ms: TRANSPORT_FALLBACK_ACK_DECODE_MS,
+                        ..Default::default()
+                    },
+                    now_ms,
+                );
             }
         }
         did_progress
@@ -18972,7 +19058,7 @@ mod tests {
         };
 
         // Frame #1: IDR keyframe.
-        assert!(ingest_inbound_video_packet(&client, &make_av1_pkt(1, true)));
+        assert!(ingest_inbound_video_packet(&client, &make_av1_pkt(1, true), false));
         assert!(client.frames.has_decodable_initial_frame());
         let (delivered_frame, mut last_seq, needs_kf) = client.frames.select_next_h264_frame(0);
         assert!(delivered_frame.is_some());
@@ -18981,7 +19067,8 @@ mod tests {
 
         // Frames #2..=#111 (110 contiguous P-frames): initial IDR is evicted after 96 frames.
         for seq in 2u32..=111u32 {
-            let did_progress = ingest_inbound_video_packet(&client, &make_av1_pkt(seq, false));
+            let did_progress =
+                ingest_inbound_video_packet(&client, &make_av1_pkt(seq, false), false);
             assert!(
                 did_progress,
                 "ingest_inbound_video_packet must keep reporting did_progress=true at frame #{seq}"
@@ -19005,13 +19092,13 @@ mod tests {
         // After `clear_h264()`, orphan P-frames before any new IDR must NOT mark initial frame decodable.
         client.frames.clear_h264();
         assert!(!client.frames.has_decodable_initial_frame());
-        assert!(!ingest_inbound_video_packet(&client, &make_av1_pkt(112, false)));
+        assert!(!ingest_inbound_video_packet(&client, &make_av1_pkt(112, false), false));
         assert!(!client.frames.has_decodable_initial_frame());
 
         // Same after `prepare_for_resubscribe(true)`.
         client.frames.prepare_for_resubscribe(true);
         assert!(!client.frames.has_decodable_initial_frame());
-        assert!(!ingest_inbound_video_packet(&client, &make_av1_pkt(113, false)));
+        assert!(!ingest_inbound_video_packet(&client, &make_av1_pkt(113, false), false));
         assert!(!client.frames.has_decodable_initial_frame());
 
         client.disconnect();
@@ -19034,5 +19121,234 @@ mod tests {
         assert!(!should_emit_udp_only_drought_pli(7_199, 4_200, 2));
         assert!(should_emit_udp_only_drought_pli(7_200, 4_200, 2));
         assert!(should_emit_udp_only_drought_pli(10_200, 7_200, 9));
+    }
+
+    #[test]
+    fn fb_7b04c0e6_transport_fallback_video_ack_gating_and_throttle() {
+        // Must stay off when not on UDP, before viewer has sent real ACKs, or before first viewer ACK timestamp.
+        assert!(!should_emit_transport_fallback_video_ack(false, true, 1_000, 0, 5_000));
+        assert!(!should_emit_transport_fallback_video_ack(true, false, 1_000, 0, 5_000));
+        assert!(!should_emit_transport_fallback_video_ack(true, true, 0, 0, 5_000));
+
+        // Healthy viewer ACKs (< 1200ms since last frontend send_video_ack): NEVER emit fallback ACK.
+        assert!(!should_emit_transport_fallback_video_ack(true, true, 1_000, 0, 1_016));
+        assert!(!should_emit_transport_fallback_video_ack(true, true, 1_000, 0, 2_199));
+
+        // Transient frontend decoder stall (>= 1200ms): emit first fallback ACK immediately...
+        assert!(should_emit_transport_fallback_video_ack(true, true, 1_000, 0, 2_200));
+        // ...then throttle subsequent fallback ACKs to >= 250ms!
+        assert!(!should_emit_transport_fallback_video_ack(true, true, 1_000, 2_200, 2_300));
+        assert!(!should_emit_transport_fallback_video_ack(true, true, 1_000, 2_200, 2_449));
+        assert!(should_emit_transport_fallback_video_ack(true, true, 1_000, 2_200, 2_450));
+
+        // As soon as a fresh frontend viewer ACK arrives (e.g. at 2_500ms), fallback turns back off!
+        assert!(!should_emit_transport_fallback_video_ack(true, true, 2_500, 2_450, 2_750));
+        assert!(!should_emit_transport_fallback_video_ack(true, true, 2_500, 2_450, 3_699));
+        assert!(should_emit_transport_fallback_video_ack(true, true, 2_500, 2_450, 3_700));
+    }
+
+    #[tokio::test]
+    async fn fb_7b04c0e6_ingest_udp_emits_throttled_fallback_ack_without_overwriting_viewer_ts() {
+        use std::path::{Path, PathBuf};
+        use kuku_proto::{RemoteAppEntry, RemoteNodeKind, TargetCapabilities};
+        use crate::server::{RemoteHostBackend, spawn_krp_host_server};
+
+        struct FallbackAckSilentHost {
+            host_id: String,
+            staging: PathBuf,
+        }
+        impl RemoteHostBackend for FallbackAckSilentHost {
+            fn host_identity(&self) -> (String, String, String) {
+                (self.host_id.clone(), "FallbackAckHost".into(), "macos".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("246810")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(
+                    tid, proof, "246810",
+                ))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "primary".into(),
+                    name: "Primary".into(),
+                    status: "online".into(),
+                    resolution: (1920, 1080),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: TargetCapabilities::for_desktop_host(
+                        RemoteNodeKind::MacOsDesktop,
+                        1,
+                        60,
+                    ),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Ok("c".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(
+                &self,
+                _: &str,
+                _: &str,
+                _: bool,
+                _: Option<&str>,
+            ) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let stage_dir = std::env::temp_dir().join(format!(
+            "kuku-fb7b04c0e6-fallback-ack-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&stage_dir);
+        let host = Arc::new(FallbackAckSilentHost {
+            host_id: format!("host-fb7b04c0e6-{}", uuid::Uuid::new_v4().simple()),
+            staging: stage_dir.clone(),
+        });
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let port = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&host) as Arc<dyn RemoteHostBackend>,
+            shut_rx,
+        )
+        .unwrap();
+        let client = KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"),
+            "FallbackAckTest",
+            "ios",
+            Some("246810".into()),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let make_av1_pkt = |seq: u32, keyframe: bool| -> Vec<u8> {
+            let body: &[u8] = if keyframe {
+                &[0x0a, 0x02, 0xaa, 0xbb, 0x32, 0x02, 0x01, 0x02]
+            } else {
+                &[0x32, 0x02, 0x03, 0x04]
+            };
+            VideoFrameHeader {
+                width: 1920,
+                height: 1080,
+                seq,
+                codec: VideoFrameCodec::Av1,
+                rotation_deg: 0,
+                keyframe,
+                yuv444: false,
+                source_id: 0,
+                payload_len: body.len() as u32,
+            }
+            .encode_with_payload(body)
+        };
+
+        // Frame 1 arrives and frontend viewer sends a real post-decode ACK -> sets viewer_sends_acks & timestamp.
+        assert!(ingest_inbound_video_packet(&client, &make_av1_pkt(1, true), true));
+        client
+            .send_video_ack(VideoFrameAck {
+                acked_seq: 1,
+                flags: 0,
+                render_delay_ms: 4,
+                ..Default::default()
+            })
+            .expect("real viewer ACK");
+        assert!(client.viewer_sends_acks.load(Ordering::Relaxed));
+        let real_viewer_ts = client.last_viewer_video_ack_ms.load(Ordering::Relaxed);
+        assert!(real_viewer_ts > 0);
+
+        // Immediately receiving Frame 2 (< 1200ms since viewer ACK) must NOT trigger transport fallback.
+        assert!(ingest_inbound_video_packet(&client, &make_av1_pkt(2, false), true));
+        assert_eq!(client.last_transport_fallback_ack_ms.load(Ordering::Relaxed), 0);
+
+        // Simulate >= 1200ms frontend stall by rewinding `last_viewer_video_ack_ms` past threshold.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let now_ms = client.session_started_at.elapsed().as_millis().max(1) as u64;
+        // Ensure elapsed >= 1250ms by storing `1` and waiting if session elapsed < 1250ms?
+        // Wait: instead of sleeping 1.2s, check only when session_started_at >= 1250ms OR use
+        // `tokio::time::sleep` of 1250ms! 1.25s in one async test is fast and completely real.
+        let wait_ms = VIEWER_ACK_STALL_FALLBACK_THRESHOLD_MS
+            .saturating_add(30)
+            .saturating_sub(now_ms.saturating_sub(real_viewer_ts));
+        if wait_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        }
+
+        // Complete UDP Frame 3 arrives during decoder stall -> MUST emit fallback ACK without
+        // overwriting `last_viewer_video_ack_ms`!
+        assert!(ingest_inbound_video_packet(&client, &make_av1_pkt(3, false), true));
+        let fb_ts1 = client.last_transport_fallback_ack_ms.load(Ordering::Relaxed);
+        assert!(fb_ts1 > 0, "expected transport fallback ACK after >= 1200ms stall");
+        assert_eq!(
+            client.last_viewer_video_ack_ms.load(Ordering::Relaxed),
+            real_viewer_ts,
+            "transport fallback ACK must NEVER overwrite last_viewer_video_ack_ms"
+        );
+
+        // Frame 4 arriving 5ms later (< 250ms throttle) must NOT advance fallback timestamp.
+        assert!(ingest_inbound_video_packet(&client, &make_av1_pkt(4, false), true));
+        assert_eq!(
+            client.last_transport_fallback_ack_ms.load(Ordering::Relaxed),
+            fb_ts1,
+            "transport fallback ACK must be throttled to >= 250ms"
+        );
+
+        // Frontend recovers and sends a real ACK -> advances `last_viewer_video_ack_ms` and
+        // immediately suppresses further fallback ACKs even after >= 250ms!
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        client
+            .send_video_ack(VideoFrameAck {
+                acked_seq: 4,
+                flags: 0,
+                render_delay_ms: 5,
+                ..Default::default()
+            })
+            .expect("recovered viewer ACK");
+        let recovered_viewer_ts = client.last_viewer_video_ack_ms.load(Ordering::Relaxed);
+        assert!(recovered_viewer_ts > real_viewer_ts);
+        assert!(ingest_inbound_video_packet(&client, &make_av1_pkt(5, false), true));
+        assert_eq!(
+            client.last_transport_fallback_ack_ms.load(Ordering::Relaxed),
+            fb_ts1,
+            "once frontend decoder resumes send_video_ack(), fallback ACKs must stop immediately"
+        );
+
+        client.disconnect();
+        let _ = shut_tx.send(true);
+        let _ = std::fs::remove_dir_all(&stage_dir);
     }
 }

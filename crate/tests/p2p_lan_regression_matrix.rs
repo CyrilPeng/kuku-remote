@@ -883,8 +883,14 @@ async fn tc_065_healthy_lan_zero_frame_over_1500ms_recovers_via_keyframe_fallbac
     let _ = stop_tx.send(true);
 }
 
+/// Serializes tests that read or emit `strikes=1` into the process-global diagnostic ring buffer
+/// so parallel test execution never injects unrelated `net.udp` log lines into `tc_067`.
+static DIAG_LOG_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tc_067_pre_frame0_oneway_udp_blackhole_sends_single_demote_flag_with_zero_breaker_strikes() {
+    let _diag_guard = DIAG_LOG_TEST_LOCK.lock().await;
     // Blind Spot #5: One-way pre-frame0 UDP blackhole (0 UDP frags received, 0 TCP frames received).
     // Part A (Wire audit): Real `KrpRemoteClient` connected to a loopback KRP server that activates
     // UDP (responds to UDP ping so `udp_active == true`) while dropping all Host->Client UDP video
@@ -1146,4 +1152,120 @@ async fn tc_068_multi_session_cursor_capture_or_aggregation_survives_second_view
     .expect("host cursor capture must reset to false once all cursor-requesting viewers disconnect");
 
     let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn tc_069_fb_7b04c0e6_host_strike1_autonomous_udp_demotion_matches_client_30s_and_clears_rx_confirmed() {
+    let _diag_guard = DIAG_LOG_TEST_LOCK.lock().await;
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32};
+    use kuku_remote::p2p::subtransport::{
+        UDP_DEMOTE_STRIKE1_COOLDOWN_MS, UDP_DEMOTE_STRIKE1_COOLDOWN_SECS, UdpEpochCircuitBreaker,
+    };
+    use kuku_remote::server::{
+        HostUdpDemotion, apply_host_writer_udp_demotion, trigger_autonomous_udp_demotion,
+    };
+    use kuku_remote::udp_fast::{HostUdpMux, generate_udp_session_key};
+
+    // Shared constant locks Host (seconds) and Client (milliseconds) to the exact same 30s Strike-1 window.
+    assert_eq!(UDP_DEMOTE_STRIKE1_COOLDOWN_SECS, 30);
+    assert_eq!(UDP_DEMOTE_STRIKE1_COOLDOWN_MS, 30_000);
+
+    let mux = HostUdpMux::bind_matching(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0)
+        .expect("bind HostUdpMux");
+    let (key, _, _) = generate_udp_session_key();
+    let (handle, _urx) = mux.register_session(&key).expect("register_session");
+    let peer: std::net::SocketAddr = "127.0.0.1:41234".parse().unwrap();
+    handle.preconfirm_peer(peer);
+    assert!(handle.is_active());
+
+    let t0 = Instant::now();
+    let epoch = 11u64;
+    let mut first_udp_sent_at = Some(t0);
+    let mut rolling_udp_unacked = Some((t0, 50u64, 4u32));
+    let any_udp_acked = AtomicBool::new(true);
+    let first_udp_seq = AtomicU32::new(99);
+    let demote_strikes = AtomicU8::new(0);
+    let mut demotion = HostUdpDemotion::Active;
+    let auto_kf = AtomicBool::new(false);
+    let switch_udp_kf = AtomicBool::new(true);
+
+    // Autonomous host demotion on Strike 1 must set >= 30s cooldown AND clear `rx_confirmed` so
+    // `handle.is_active()` drops to `false` (no unilateral +20s re-promotion / Strike-2 cascade!).
+    let strike1_cooldown = trigger_autonomous_udp_demotion(
+        t0,
+        Some(&handle),
+        &mut first_udp_sent_at,
+        &mut rolling_udp_unacked,
+        &any_udp_acked,
+        &first_udp_seq,
+        &demote_strikes,
+        &mut demotion,
+        &auto_kf,
+        &switch_udp_kf,
+        "host mid-session UDP video stalled",
+    );
+    assert_eq!(
+        strike1_cooldown,
+        Duration::from_millis(UDP_DEMOTE_STRIKE1_COOLDOWN_MS)
+    );
+    assert!(!demotion.is_udp_allowed_for_epoch(t0 + Duration::from_secs(20), epoch));
+    assert!(!demotion.is_udp_allowed_for_epoch(t0 + Duration::from_secs(25), epoch));
+    assert!(demotion.is_udp_allowed_for_epoch(t0 + Duration::from_secs(30), epoch));
+    assert!(
+        !handle.is_active(),
+        "autonomous host demotion must clear rx_confirmed so Host waits for fresh Client PROBE"
+    );
+
+    // Writer demotion path (`apply_host_writer_udp_demotion`) must enforce the same `rx_confirmed` reset.
+    handle.preconfirm_peer(peer);
+    assert!(handle.is_active());
+    let breaker = UdpEpochCircuitBreaker::new(epoch);
+    let _ = apply_host_writer_udp_demotion(
+        t0 + Duration::from_secs(31),
+        Some(Duration::from_secs(UDP_DEMOTE_STRIKE1_COOLDOWN_SECS)),
+        true,
+        epoch,
+        &breaker,
+        Some(&handle),
+        &mut demotion,
+        &switch_udp_kf,
+        &first_udp_seq,
+        &mut first_udp_sent_at,
+        &mut rolling_udp_unacked,
+    );
+    assert!(
+        !handle.is_active(),
+        "writer host demotion must clear rx_confirmed unconditionally"
+    );
+}
+
+#[test]
+fn tc_070_fb_7b04c0e6_client_transport_fallback_video_ack_prevents_false_lan_udp_demotion() {
+    use kuku_remote::client::{
+        TRANSPORT_FALLBACK_ACK_DECODE_MS, TRANSPORT_FALLBACK_ACK_INTERVAL_MS,
+        VIEWER_ACK_STALL_FALLBACK_THRESHOLD_MS, should_emit_transport_fallback_video_ack,
+    };
+
+    assert_eq!(VIEWER_ACK_STALL_FALLBACK_THRESHOLD_MS, 1_200);
+    assert_eq!(TRANSPORT_FALLBACK_ACK_INTERVAL_MS, 250);
+    assert_eq!(TRANSPORT_FALLBACK_ACK_DECODE_MS, 250);
+
+    // Healthy frontend ACKs (< 1200ms) -> false.
+    assert!(!should_emit_transport_fallback_video_ack(true, true, 10_000, 0, 10_016));
+    assert!(!should_emit_transport_fallback_video_ack(true, true, 10_000, 0, 11_199));
+
+    // Frontend decoder stalls >= 1200ms while complete UDP frames keep arriving -> true, throttled >= 250ms.
+    assert!(should_emit_transport_fallback_video_ack(true, true, 10_000, 0, 11_200));
+    assert!(!should_emit_transport_fallback_video_ack(true, true, 10_000, 11_200, 11_449));
+    assert!(should_emit_transport_fallback_video_ack(true, true, 10_000, 11_200, 11_450));
+
+    // Non-UDP frames or pre-viewer-ACK state -> false (handled by pre-Frame-0 branch).
+    assert!(!should_emit_transport_fallback_video_ack(false, true, 10_000, 0, 12_000));
+    assert!(!should_emit_transport_fallback_video_ack(true, false, 10_000, 0, 12_000));
+    assert!(!should_emit_transport_fallback_video_ack(true, true, 0, 0, 12_000));
+
+    // Fresh viewer ACK arrives at 11_600ms -> fallback immediately stops until another >= 1200ms pause.
+    assert!(!should_emit_transport_fallback_video_ack(true, true, 11_600, 11_450, 11_700));
+    assert!(!should_emit_transport_fallback_video_ack(true, true, 11_600, 11_450, 12_799));
+    assert!(should_emit_transport_fallback_video_ack(true, true, 11_600, 11_450, 12_800));
 }

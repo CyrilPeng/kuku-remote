@@ -12659,6 +12659,314 @@ fn android_write_system_clipboard_text(app: &AppHandle, text: &str) -> Result<()
     Err("clipboard_fallback".into())
 }
 
+#[cfg(target_os = "linux")]
+struct LinuxGtkTargetFlags {
+    include_files: bool,
+    fallback_uri_list: bool,
+    has_text: bool,
+    has_image_png: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn build_linux_gtk_empty_bundle(
+    preserve_cached: bool,
+) -> crate::desktop_host::LocalClipboardBundle {
+    let (seq, updated_at_ms) = if preserve_cached {
+        crate::desktop_host::read_cached_linux_clip_seq()
+    } else {
+        crate::desktop_host::bump_or_read_linux_clip_seq("empty", false)
+    };
+    let age_ms = crate::desktop_host::clipboard_age_ms(updated_at_ms);
+    crate::desktop_host::LocalClipboardBundle {
+        kind: "empty".into(),
+        text: String::new(),
+        files: Vec::new(),
+        seq,
+        updated_at_ms,
+        age_ms,
+        image_png_base64: None,
+        image_sha256: None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn request_linux_gtk_image_or_empty(
+    clipboard: &gtk::Clipboard,
+    tx: tokio::sync::oneshot::Sender<Option<crate::desktop_host::LocalClipboardBundle>>,
+    preserve_cached_on_empty: bool,
+) {
+    let png_atom = gdk::Atom::intern("image/png");
+    clipboard.request_contents(&png_atom, move |_clipboard, sel| {
+        let raw_png = if sel.length() > 0 { sel.data() } else { Vec::new() };
+        if !raw_png.is_empty()
+            && let Some(fitted) = crate::desktop_host::fit_clipboard_png_bytes(raw_png)
+            && crate::desktop_host::is_valid_png_bytes(&fitted)
+        {
+            let sha = crate::desktop_host::sha256_hex_bytes(&fitted);
+            let fp = format!("image:{sha}");
+            let (seq, updated_at_ms) =
+                crate::desktop_host::bump_or_read_linux_clip_seq(&fp, false);
+            let age_ms = crate::desktop_host::clipboard_age_ms(updated_at_ms);
+            let _ = tx.send(Some(crate::desktop_host::LocalClipboardBundle {
+                kind: "image".into(),
+                text: String::new(),
+                files: Vec::new(),
+                seq,
+                updated_at_ms,
+                age_ms,
+                image_png_base64: Some(kuku_remote::base64_encode(&fitted)),
+                image_sha256: Some(sha),
+            }));
+            return;
+        }
+        let _ = tx.send(Some(build_linux_gtk_empty_bundle(
+            preserve_cached_on_empty,
+        )));
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn request_linux_gtk_text_then_image(
+    clipboard: &gtk::Clipboard,
+    has_image_png: bool,
+    tx: tokio::sync::oneshot::Sender<Option<crate::desktop_host::LocalClipboardBundle>>,
+    preserve_cached_on_empty: bool,
+) {
+    clipboard.request_text(move |clipboard, maybe_text| {
+        if let Some(text) = maybe_text
+            && !text.is_empty()
+            && !crate::desktop_host::looks_like_binary_png_text(text)
+        {
+            let fp = format!(
+                "text:{:x}",
+                crate::desktop_host::fast_hash_frame_u64(text.as_bytes())
+            );
+            let (seq, updated_at_ms) =
+                crate::desktop_host::bump_or_read_linux_clip_seq(&fp, false);
+            let age_ms = crate::desktop_host::clipboard_age_ms(updated_at_ms);
+            let _ = tx.send(Some(crate::desktop_host::LocalClipboardBundle {
+                kind: "text".into(),
+                text: text.to_owned(),
+                files: Vec::new(),
+                seq,
+                updated_at_ms,
+                age_ms,
+                image_png_base64: None,
+                image_sha256: None,
+            }));
+            return;
+        }
+        if has_image_png {
+            request_linux_gtk_image_or_empty(clipboard, tx, preserve_cached_on_empty);
+        } else {
+            let _ = tx.send(Some(build_linux_gtk_empty_bundle(
+                preserve_cached_on_empty,
+            )));
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn request_linux_gtk_uri_then_fallback(
+    clipboard: &gtk::Clipboard,
+    is_gnome: bool,
+    flags: LinuxGtkTargetFlags,
+    tx: tokio::sync::oneshot::Sender<Option<crate::desktop_host::LocalClipboardBundle>>,
+) {
+    let atom_name = if is_gnome {
+        "x-special/gnome-copied-files"
+    } else {
+        "text/uri-list"
+    };
+    let atom = gdk::Atom::intern(atom_name);
+    clipboard.request_contents(&atom, move |clipboard, sel| {
+        let raw_bytes = if sel.length() > 0 { sel.data() } else { Vec::new() };
+        if !raw_bytes.is_empty() {
+            let raw = String::from_utf8_lossy(&raw_bytes);
+            match crate::desktop_host::classify_linux_uri_probe_outcome(
+                flags.include_files,
+                &raw,
+                is_gnome,
+            ) {
+                crate::desktop_host::LinuxUriProbeOutcome::Files { fingerprint, files } => {
+                    let (seq, updated_at_ms) =
+                        crate::desktop_host::bump_or_read_linux_clip_seq(&fingerprint, false);
+                    let age_ms = crate::desktop_host::clipboard_age_ms(updated_at_ms);
+                    let _ = tx.send(Some(crate::desktop_host::LocalClipboardBundle {
+                        kind: "files".into(),
+                        text: String::new(),
+                        files,
+                        seq,
+                        updated_at_ms,
+                        age_ms,
+                        image_png_base64: None,
+                        image_sha256: None,
+                    }));
+                    return;
+                }
+                crate::desktop_host::LinuxUriProbeOutcome::Cut => {
+                    if flags.has_text {
+                        request_linux_gtk_text_then_image(
+                            clipboard,
+                            flags.has_image_png,
+                            tx,
+                            false,
+                        );
+                    } else if flags.has_image_png {
+                        request_linux_gtk_image_or_empty(clipboard, tx, false);
+                    } else {
+                        let _ = tx.send(Some(build_linux_gtk_empty_bundle(false)));
+                    }
+                    return;
+                }
+                crate::desktop_host::LinuxUriProbeOutcome::Empty => {}
+            }
+        }
+        if is_gnome && flags.fallback_uri_list {
+            let next_flags = LinuxGtkTargetFlags {
+                fallback_uri_list: false,
+                ..flags
+            };
+            request_linux_gtk_uri_then_fallback(clipboard, false, next_flags, tx);
+            return;
+        }
+        let preserve_cached_on_empty =
+            raw_bytes.is_empty() && !flags.has_text && !flags.has_image_png;
+        if flags.has_text {
+            request_linux_gtk_text_then_image(
+                clipboard,
+                flags.has_image_png,
+                tx,
+                preserve_cached_on_empty,
+            );
+        } else if flags.has_image_png {
+            request_linux_gtk_image_or_empty(clipboard, tx, preserve_cached_on_empty);
+        } else {
+            let _ = tx.send(Some(build_linux_gtk_empty_bundle(
+                preserve_cached_on_empty,
+            )));
+        }
+    });
+}
+
+/// Reads the Linux clipboard in-process via GTK3 async callbacks on the GTK main thread
+/// (`request_contents(TARGETS)` -> `SelectionData::targets()` -> `request_contents` /
+/// `request_text`), avoiding external `wl-paste` subprocesses that create transient
+/// `xdg_toplevel` surfaces and trigger focus/blur loops + Ubuntu Dock ghost icons on
+/// GNOME Wayland (GitHub #133).
+#[cfg(target_os = "linux")]
+async fn read_linux_gtk_clipboard_bundle(
+    app: &AppHandle,
+    include_files: bool,
+) -> Result<Option<crate::desktop_host::LocalClipboardBundle>, String> {
+    let (tx, rx) =
+        tokio::sync::oneshot::channel::<Option<crate::desktop_host::LocalClipboardBundle>>();
+    if let Err(err) = app.run_on_main_thread(move || {
+        let Some(display) = gdk::Display::default() else {
+            let _ = tx.send(None);
+            return;
+        };
+        let clipboard = gtk::Clipboard::for_display(&display, &gdk::SELECTION_CLIPBOARD);
+        // Non-blocking GTK3 target query: `gtk_clipboard_request_targets` is implemented in
+        // GTK3 as `request_contents(TARGETS)` + `SelectionData::targets()`.
+        let targets_atom = gdk::Atom::intern("TARGETS");
+        clipboard.request_contents(&targets_atom, move |clipboard, selection_data| {
+            let offered = selection_data.targets().unwrap_or_default();
+            let offered_is_empty = offered.is_empty();
+            let mut has_gnome_copied_files = false;
+            let mut has_uri_list = false;
+            let mut has_text = false;
+            let mut has_image_png = false;
+            for atom in offered {
+                let name = atom.name();
+                let mime = name.as_str().trim().to_ascii_lowercase();
+                if mime == "x-special/gnome-copied-files" {
+                    has_gnome_copied_files = true;
+                } else if mime == "text/uri-list" {
+                    has_uri_list = true;
+                } else if mime == "text/plain"
+                    || mime.starts_with("text/plain;")
+                    || mime == "utf8_string"
+                    || mime == "string"
+                    || mime == "text"
+                {
+                    has_text = true;
+                } else if mime == "image/png" {
+                    has_image_png = true;
+                }
+            }
+            if has_gnome_copied_files || has_uri_list {
+                let is_gnome = has_gnome_copied_files;
+                let flags = LinuxGtkTargetFlags {
+                    include_files,
+                    fallback_uri_list: is_gnome && has_uri_list,
+                    has_text,
+                    has_image_png,
+                };
+                request_linux_gtk_uri_then_fallback(clipboard, is_gnome, flags, tx);
+            } else if has_text {
+                request_linux_gtk_text_then_image(clipboard, has_image_png, tx, false);
+            } else if has_image_png {
+                request_linux_gtk_image_or_empty(clipboard, tx, false);
+            } else {
+                request_linux_gtk_text_then_image(clipboard, false, tx, offered_is_empty);
+            }
+        });
+    }) {
+        tracing::debug!(error = %err, "linux gtk clipboard main-thread dispatch failed");
+        return Ok(None);
+    }
+    match tokio::time::timeout(std::time::Duration::from_millis(400), rx).await {
+        Ok(Ok(bundle_opt)) => Ok(bundle_opt),
+        Ok(Err(_)) | Err(_) => Ok(Some(build_linux_gtk_empty_bundle(true))),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn read_linux_gtk_clipboard_text(app: &AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+    if let Err(err) = app.run_on_main_thread(move || {
+        let Some(display) = gdk::Display::default() else {
+            let _ = tx.send(None);
+            return;
+        };
+        let clipboard = gtk::Clipboard::for_display(&display, &gdk::SELECTION_CLIPBOARD);
+        clipboard.request_text(move |_clipboard, maybe_text| {
+            let text = maybe_text
+                .filter(|t| !crate::desktop_host::looks_like_binary_png_text(t))
+                .map(str::to_owned)
+                .unwrap_or_default();
+            let _ = tx.send(Some(text));
+        });
+    }) {
+        tracing::debug!(error = %err, "linux gtk clipboard text dispatch failed");
+        return Ok(None);
+    }
+    match tokio::time::timeout(std::time::Duration::from_millis(400), rx).await {
+        Ok(Ok(text_opt)) => Ok(text_opt),
+        Ok(Err(_)) | Err(_) => Ok(Some(String::new())),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn write_linux_gtk_clipboard_text(app: &AppHandle, text: String) -> Result<bool, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+    app.run_on_main_thread(move || {
+        let Some(display) = gdk::Display::default() else {
+            let _ = tx.send(false);
+            return;
+        };
+        let clipboard = gtk::Clipboard::for_display(&display, &gdk::SELECTION_CLIPBOARD);
+        clipboard.set_text(&text);
+        let _ = tx.send(true);
+    })
+    .map_err(|e| format!("linux gtk clipboard write dispatch failed: {e}"))?;
+    match tokio::time::timeout(std::time::Duration::from_millis(400), rx).await {
+        Ok(Ok(written)) => Ok(written),
+        Ok(Err(_)) | Err(_) => Ok(false),
+    }
+}
+
 #[tauri::command]
 pub async fn read_local_clipboard_text(app: AppHandle) -> Result<String, String> {
     #[cfg(target_os = "ios")]
@@ -12686,7 +12994,20 @@ pub async fn read_local_clipboard_text(app: AppHandle) -> Result<String, String>
     {
         android_read_system_clipboard_snapshot(&app).map(|(txt, _, _)| txt)
     }
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg(target_os = "linux")]
+    {
+        Box::pin(async move {
+            match read_linux_gtk_clipboard_text(&app).await? {
+                Some(text) => Ok(text),
+                None if crate::desktop_host::is_linux_wayland_clipboard_env() => Ok(String::new()),
+                None => tokio::task::spawn_blocking(crate::desktop_host::get_clipboard)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            }
+        })
+        .await
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_os = "linux")))]
     {
         let _ = app;
         tokio::task::spawn_blocking(crate::desktop_host::get_clipboard)
@@ -12711,7 +13032,22 @@ pub async fn read_local_clipboard_bundle(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        #[cfg(target_os = "linux")]
+        let bundle = {
+            match read_linux_gtk_clipboard_bundle(&app, want_files).await? {
+                Some(bundle) => bundle,
+                None if crate::desktop_host::is_linux_wayland_clipboard_env() => {
+                    // Never fall back to spawning `wl-paste` on Wayland GUI (GitHub #133).
+                    build_linux_gtk_empty_bundle(true)
+                }
+                None => tokio::task::spawn_blocking(move || {
+                    crate::desktop_host::read_local_clipboard_bundle_ex(want_files)
+                })
+                .await
+                .map_err(|e| e.to_string())??,
+            }
+        };
+        #[cfg(not(any(target_os = "ios", target_os = "android", target_os = "linux")))]
         let bundle = {
             let _ = app;
             tokio::task::spawn_blocking(move || {
@@ -12857,7 +13193,47 @@ pub async fn write_local_clipboard_text(
         let _ = source_host_id;
         android_write_system_clipboard_text(&app, &text)
     }
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg(target_os = "linux")]
+    {
+        Box::pin(async move {
+            let normalized_source = source_host_id
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let source_for_event = normalized_source.clone();
+            let text_sha256 = clipboard_text_digest(&text);
+            let wrote_via_gtk = write_linux_gtk_clipboard_text(&app, text.clone())
+                .await
+                .unwrap_or(false);
+            let seq = if wrote_via_gtk {
+                let (seq_after, _) =
+                    crate::desktop_host::record_linux_clipboard_text_written(&text);
+                if let Some(src_host) = normalized_source {
+                    record_suppressed_clipboard_text_echo(text_sha256, seq_after, src_host);
+                }
+                seq_after
+            } else if crate::desktop_host::is_linux_wayland_clipboard_env() {
+                return Err(
+                    "CAPABILITY_UNSUPPORTED: Linux Wayland GTK display unavailable for clipboard write"
+                        .into(),
+                );
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    crate::desktop_host::set_clipboard(&text)?;
+                    let (seq_after, _) = crate::desktop_host::read_cached_linux_clip_seq();
+                    if let Some(src_host) = normalized_source {
+                        record_suppressed_clipboard_text_echo(text_sha256, seq_after, src_host);
+                    }
+                    Ok::<u64, String>(seq_after)
+                })
+                .await
+                .map_err(|e| e.to_string())??
+            };
+            emit_local_clipboard_changed(&app, seq, source_for_event, "text");
+            Ok(())
+        })
+        .await
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_os = "linux")))]
     {
         Box::pin(async move {
             let normalized_source = source_host_id

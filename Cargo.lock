@@ -3295,6 +3295,8 @@ version = "0.1.9"
 dependencies = [
  "ed25519-dalek 2.2.0",
  "flate2",
+ "gdk",
+ "gtk",
  "jni 0.21.1",
  "kuku-apk",
  "kuku-core",

@@ -3973,6 +3973,8 @@ static void kuku_ios_sync_safe_area_css_vars_on_main(UIView *webView) {
     kuku_ios_eval_js_on_main(js);
 }
 
+extern void kuku_ios_record_webview_diag(const char *tag, const char *msg);
+
 static void kuku_ios_schedule_webcontent_recovery_on_main(id terminatedWebView) {
     if (!terminatedWebView || ![terminatedWebView isKindOfClass:[UIView class]]) {
         return;
@@ -3980,15 +3982,43 @@ static void kuku_ios_schedule_webcontent_recovery_on_main(id terminatedWebView) 
     uint64_t nowMs = kuku_rp_monotonic_ms();
     static uint64_t sLastTermMs = 0ULL;
     static NSUInteger sTermBurst = 0u;
+    static NSUInteger sTotalTerminations = 0u;
     if (sLastTermMs != 0ULL && nowMs >= sLastTermMs && (nowMs - sLastTermMs) < 15000ULL) {
         sTermBurst += 1u;
     } else {
         sTermBurst = 1u;
     }
+    sTotalTerminations += 1u;
     sLastTermMs = nowMs;
     int64_t delayMs = (sTermBurst <= 1u) ? 150 : ((sTermBurst <= 4u) ? 600 : 2000);
-    NSLog(@"[KuKu iOS] WKWebView WebContent process terminated (burst=%lu); scheduling recovery reload in %lldms",
-          (unsigned long)sTermBurst, (long long)delayMs);
+    NSString *urlSummary = @"(unknown)";
+    SEL urlSel = NSSelectorFromString(@"URL");
+    if ([terminatedWebView respondsToSelector:urlSel]) {
+        IMP urlImp = [terminatedWebView methodForSelector:urlSel];
+        if (urlImp) {
+            typedef NSURL *(*kuku_wk_url_imp_t)(id, SEL);
+            NSURL *wvUrl = ((kuku_wk_url_imp_t)(void *)urlImp)(terminatedWebView, urlSel);
+            if (wvUrl && [wvUrl isKindOfClass:[NSURL class]]) {
+                NSString *scheme = wvUrl.scheme ?: @"";
+                NSString *host = wvUrl.host ?: @"";
+                NSString *path = wvUrl.path ?: @"";
+                if (scheme.length > 0 || host.length > 0 || path.length > 0) {
+                    urlSummary = [NSString stringWithFormat:@"%@://%@%@", scheme, host, path];
+                }
+            }
+        }
+    }
+    NSString *osVer = [NSProcessInfo processInfo].operatingSystemVersionString ?: @"unknown";
+    NSString *diagMsg = [NSString stringWithFormat:
+        @"webViewWebContentProcessDidTerminate total=%lu burst=%lu delay_ms=%lld url=%@ os=%@",
+        (unsigned long)sTotalTerminations,
+        (unsigned long)sTermBurst,
+        (long long)delayMs,
+        urlSummary,
+        osVer];
+    kuku_ios_record_webview_diag("ios.webview", diagMsg.UTF8String);
+    NSLog(@"[KuKu iOS] WKWebView WebContent process terminated (total=%lu burst=%lu url=%@); scheduling recovery reload in %lldms",
+          (unsigned long)sTotalTerminations, (unsigned long)sTermBurst, urlSummary, (long long)delayMs);
     __weak UIView *weakWebView = (UIView *)terminatedWebView;
     dispatch_after(
         dispatch_time(DISPATCH_TIME_NOW, delayMs * (int64_t)NSEC_PER_MSEC),

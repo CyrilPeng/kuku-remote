@@ -3329,7 +3329,34 @@ pub(crate) fn rgba_to_nv12(
     rgba_to_nv12_into_slice(rgba, src_w, even_w, even_h, out_nv12)
 }
 
-#[cfg(any(target_os = "windows", test))]
+/// Fast zero-allocation Annex-B H.264 scanner returning `true` iff `raw` contains at least one
+/// genuine IDR slice (`nal_unit_type == 5`) after a 3-byte (`00 00 01`) or 4-byte (`00 00 00 01`)
+/// start code. Used to enforce strict `NAL 5` keyframe truth on both NVENC and Media Foundation
+/// (`fb_7b04c0e6` / `#127`) so non-IDR `NAL 1` frames are never labeled `is_keyframe = true`.
+pub fn annex_b_has_h264_idr(raw: &[u8]) -> bool {
+    let len = raw.len();
+    let mut i = 0usize;
+    while i + 3 < len {
+        if raw[i] == 0 && raw[i + 1] == 0 {
+            let nal_pos = if raw[i + 2] == 1 {
+                i + 3
+            } else if raw[i + 2] == 0 && i + 4 < len && raw[i + 3] == 1 {
+                i + 4
+            } else {
+                i += 1;
+                continue;
+            };
+            if (raw[nal_pos] & 0x1f) == 5 {
+                return true;
+            }
+            i = nal_pos + 1;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn parse_annex_b_nal_spans(raw: &[u8]) -> Vec<(usize, usize, u8)> {
     let mut nal_spans: Vec<(usize, usize, u8)> = Vec::new();
     let mut i = 0usize;
@@ -3366,7 +3393,6 @@ fn parse_annex_b_nal_spans(raw: &[u8]) -> Vec<(usize, usize, u8)> {
     nal_spans
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn trim_trailing_rbsp_zeroes(slice: &[u8]) -> &[u8] {
     let mut end = slice.len();
     while end > 1 && slice[end - 1] == 0 {
@@ -3377,8 +3403,7 @@ fn trim_trailing_rbsp_zeroes(slice: &[u8]) -> &[u8] {
 
 /// Extracts and caches `SPS` (`NAL 7`) and `PPS` (`NAL 8`) units from an out-of-band Annex-B
 /// sequence header blob (such as Media Foundation `MF_MT_MPEG_SEQUENCE_HEADER`).
-#[cfg(any(target_os = "windows", test))]
-pub(crate) fn extract_sps_pps_from_annex_b(
+pub fn extract_sps_pps_from_annex_b(
     raw: &[u8],
     cached_sps: &mut Vec<u8>,
     cached_pps: &mut Vec<u8>,
@@ -3404,14 +3429,16 @@ pub(crate) fn extract_sps_pps_from_annex_b(
     }
 }
 
-/// Normalizes an Annex-B H.264 byte buffer from Media Foundation:
+/// Normalizes an Annex-B H.264 byte buffer from Media Foundation or NVENC:
 /// - Caches any SPS (`NAL 7`) and PPS (`NAL 8`) units encountered,
-/// - Detects whether the access unit is an IDR (`NAL 5`) or `MFSampleExtension_CleanPoint` keyframe,
+/// - Enforces strict `NAL 5` IDR truth for the returned `is_keyframe` flag (`fb_7b04c0e6` / `#127`):
+///   non-IDR recovery Intra slices (`NAL 1`, even with `MFSampleExtension_CleanPoint = 1`) are
+///   NEVER labeled `is_keyframe = true`, preventing WebCodecs / iOS 16.4 WebKit `Decoder failure`
+///   on `EncodedVideoChunk({ type: "key" })`,
 /// - Prepends cached `SPS` + `PPS` (preserving leading `AUD` `NAL 9` per ITU-T H.264 §7.4.1.2.3)
-///   whenever a hardware MFT (Intel QSV / AMD AMF / NVENC) omits in-band parameter sets on
-///   mid-stream `CODECAPI_AVEncVideoForceKeyFrame` keyframes.
-#[cfg(any(target_os = "windows", test))]
-pub(crate) fn normalize_mf_h264_annex_b_with_clean_point(
+///   whenever `is_idr || force_clean_point` so hardware MFT / NVENC keyframes and recovery slices
+///   always carry in-band parameter sets.
+pub fn normalize_mf_h264_annex_b_with_clean_point(
     raw: &[u8],
     cached_sps: &mut Vec<u8>,
     cached_pps: &mut Vec<u8>,
@@ -3459,9 +3486,10 @@ pub(crate) fn normalize_mf_h264_annex_b_with_clean_point(
         return None;
     }
 
-    let is_keyframe = is_idr || force_clean_point;
+    let is_keyframe = is_idr;
+    let prepend_param_sets = is_idr || force_clean_point;
     let mut out = Vec::with_capacity(raw.len() + cached_sps.len() + cached_pps.len() + 32);
-    if is_keyframe {
+    if prepend_param_sets {
         let mut span_idx = 0usize;
         // Keep Access Unit Delimiter (`NAL 9`) strictly first per ITU-T H.264 §7.4.1.2.3.
         if nal_spans.first().is_some_and(|&(_, _, nt)| nt == 9) {
@@ -8730,7 +8758,7 @@ mod win_mf {
                     }
                     if let Some((mut st_au, mut st_kf, st_pts)) = self.staging_incomplete_au.take() {
                         let _ = super::append_h264_continuation_slices_annex_b(&mut st_au, &raw_bytes);
-                        st_kf |= clean_pt;
+                        st_kf |= super::annex_b_has_h264_idr(&raw_bytes);
                         if incomplete {
                             self.staging_incomplete_au = Some((st_au, st_kf, st_pts));
                         } else {
@@ -8739,7 +8767,7 @@ mod win_mf {
                     } else if let Some(back) = self.pending_outputs.back_mut() {
                         let _ =
                             super::append_h264_continuation_slices_annex_b(&mut back.0, &raw_bytes);
-                        back.1 |= clean_pt;
+                        back.1 |= super::annex_b_has_h264_idr(&raw_bytes);
                         if back.1 {
                             self.awaiting_forced_kf_output = false;
                         }
@@ -8789,7 +8817,7 @@ mod win_mf {
                         ) {
                             super::H264SpsCropPatchOutcome::Patched(patched_sps) => {
                                 self.cached_sps = patched_sps;
-                                if is_kf {
+                                if is_kf || clean_pt {
                                     let mut patched_out = Vec::with_capacity(annex_b.len() + 8);
                                     for (s, e, nt) in super::parse_annex_b_nal_spans(&annex_b) {
                                         patched_out.extend_from_slice(&[0, 0, 0, 1]);
@@ -11193,7 +11221,9 @@ mod cross_platform_h264_tests {
             ]
         );
 
-        // Hardware MFT recovery Intra slice (`NAL 1`) flagged via `MFSampleExtension_CleanPoint = 1`
+        // Hardware MFT recovery Intra slice (`NAL 1`) flagged via `MFSampleExtension_CleanPoint = 1`:
+        // Still prepends cached `SPS` + `PPS` for mid-stream recovery, while strictly returning
+        // `is_keyframe = false` because no `NAL 5` IDR slice is present (`fb_7b04c0e6` / `#127`).
         let clean_point_i_slice = [0, 0, 0, 1, 0x41, 0x9a, 0x55];
         let (out_cp, is_kf2) = normalize_mf_h264_annex_b_with_clean_point(
             &clean_point_i_slice,
@@ -11202,7 +11232,11 @@ mod cross_platform_h264_tests {
             true,
         )
         .unwrap();
-        assert!(is_kf2);
+        assert!(
+            !is_kf2,
+            "non-IDR NAL 1 recovery slice must never be marked is_keyframe=true even with CleanPoint=1"
+        );
+        assert!(!annex_b_has_h264_idr(&out_cp));
         assert_eq!(
             out_cp,
             vec![

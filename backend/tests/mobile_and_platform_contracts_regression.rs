@@ -761,14 +761,51 @@ fn issue_127_ios16_v057_dynamic_island_specificity_and_fast_annexb_contracts() {
         "Issue #127 v0.1.9.057 regression: ios_bridge.m must schedule 120/350/650ms orientation resyncs, MAX win/webView insets, and enforce Dynamic Island landscape floor"
     );
 
-    // 4. h264Decoder.ts: fast Annex-B escalation on iOS < 17 (>= 2 errors) & latency disable.
+    // 4. h264Decoder.ts: Round 16 (#127) locks iOS < 17 WebKit on optimizeForLatency=true + avcC +
+    //    native SPS, blocks prefer-software & Annex-B fallback, gates keyframes on decodeQueueSize,
+    //    and enforces strict H.264 IDR (NAL 5) verification.
     let h264_ts = fs::read_to_string(root.join("kuku-remote/src/utils/h264Decoder.ts"))
         .expect("read h264Decoder.ts");
     assert!(
-        h264_ts.contains("this.bypassSpsVuiRewrite && windowedErrors >= 2")
-            && h264_ts.contains("this.legacyIosWebKit")
-            && h264_ts.contains("this.recentH264ErrorTimestamps.length >= 1"),
-        "Issue #127 v0.1.9.057 regression: h264Decoder.ts must fast-escalate iOS < 17 to Annex-B at >= 2 errors and disable optimizeForLatency"
+        h264_ts.contains("!this.legacyIosWebKit &&")
+            && h264_ts.contains("this.recentH264ErrorTimestamps.length >= 3")
+            && h264_ts.contains("keeping avcC + native SPS, toggling hwAccel")
+            && h264_ts.contains("resetting decoder before IDR")
+            && h264_ts.contains("without IDR NAL 5; downgrading to delta"),
+        "Issue #127 Round 16 regression: h264Decoder.ts must keep optimizeForLatency=true & avcC on iOS < 17, block prefer-software/Annex-B, guard IDR queue depth, and verify NAL 5"
+    );
+}
+
+#[test]
+fn issue_127_ios_webcontent_process_termination_diag_logging_contracts() {
+    let root = repo_root();
+
+    let ios_bridge = fs::read_to_string(root.join("kuku-remote/backend/src/ios_bridge.m"))
+        .expect("read ios_bridge.m");
+    let rec_start = ios_bridge
+        .find("static void kuku_ios_schedule_webcontent_recovery_on_main(id terminatedWebView) {")
+        .expect("kuku_ios_schedule_webcontent_recovery_on_main definition");
+    let del_start = ios_bridge[rec_start..]
+        .find("@interface KukuIosWebViewRecoveryDelegate")
+        .expect("KukuIosWebViewRecoveryDelegate interface");
+    let rec_body = &ios_bridge[rec_start..rec_start + del_start];
+    assert!(
+        ios_bridge.contains("extern void kuku_ios_record_webview_diag(const char *tag, const char *msg);")
+            && rec_body.contains("kuku_ios_record_webview_diag(\"ios.webview\"")
+            && rec_body.contains("webViewWebContentProcessDidTerminate"),
+        "Issue #127 Round 16 regression: ios_bridge.m must log webViewWebContentProcessDidTerminate to kuku-diag.log via kuku_ios_record_webview_diag"
+    );
+
+    let backend_lib = fs::read_to_string(root.join("kuku-remote/backend/src/lib.rs"))
+        .expect("read backend/src/lib.rs");
+    let diag_start = backend_lib
+        .find("pub unsafe extern \"C\" fn kuku_ios_record_webview_diag(")
+        .expect("kuku_ios_record_webview_diag export in backend/src/lib.rs");
+    let diag_tail = &backend_lib[diag_start..];
+    assert!(
+        backend_lib.contains("#[cfg(target_os = \"ios\")]")
+            && diag_tail.contains("kuku_proto::record_diag(kuku_proto::DiagLevel::Warn"),
+        "Issue #127 Round 16 regression: backend/src/lib.rs must export #[cfg(target_os = \"ios\")] kuku_ios_record_webview_diag calling kuku_proto::record_diag(Warn, ...)"
     );
 }
 

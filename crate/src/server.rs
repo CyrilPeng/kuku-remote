@@ -4151,8 +4151,9 @@ pub async fn connect_host_to_relay_ws_with_paired_notify(
     .map_err(|e| format!("relay KRP session ended: {e}"))
 }
 
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HostUdpDemotion {
+pub enum HostUdpDemotion {
     Active,
     Until(Instant),
     /// S19: Replaces unbounded `Permanent` lockup with an epoch-scoped lock + 5-min self-heal bound.
@@ -4171,7 +4172,7 @@ impl HostUdpDemotion {
     }
 
     #[inline]
-    fn is_udp_allowed_for_epoch(self, now: Instant, cur_epoch: u64) -> bool {
+    pub fn is_udp_allowed_for_epoch(self, now: Instant, cur_epoch: u64) -> bool {
         match self {
             Self::Active => true,
             Self::Until(until) => now >= until,
@@ -4180,19 +4181,27 @@ impl HostUdpDemotion {
     }
 }
 
+#[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-fn apply_host_writer_udp_demotion(
+pub fn apply_host_writer_udp_demotion(
     now: Instant,
     duration: Option<Duration>,
     record_breaker_and_sync: bool,
     cur_net_epoch: u64,
     circuit_breaker: &crate::p2p::subtransport::UdpEpochCircuitBreaker,
+    active_udp_handle: Option<&crate::udp_fast::HostUdpSessionHandle>,
     udp_video_demotion: &mut HostUdpDemotion,
     writer_transport_switch_udp_kf: &std::sync::atomic::AtomicBool,
     writer_first_udp_seq: &std::sync::atomic::AtomicU32,
     first_udp_sent_at: &mut Option<Instant>,
     rolling_udp_unacked: &mut Option<(Instant, u64, u32)>,
 ) -> Option<Vec<u8>> {
+    // S20 / fb_7b04c0e6 Poka-Yoke: ALWAYS clear `rx_confirmed` on every host UDP demotion so the
+    // host NEVER blindly blasts UDP video when its cooldown expires before the controller also
+    // exits cooldown and completes a fresh `MtuBurstProbe` confirmation!
+    if let Some(uh) = active_udp_handle {
+        uh.reset_rx_confirmed_on_demote();
+    }
     let sync_wire = if record_breaker_and_sync {
         let (tripped, wire) = circuit_breaker.record_demotion_and_encode_sync(
             cur_net_epoch,
@@ -4224,6 +4233,63 @@ fn apply_host_writer_udp_demotion(
     *first_udp_sent_at = None;
     *rolling_udp_unacked = None;
     sync_wire
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn trigger_autonomous_udp_demotion(
+    now: Instant,
+    active_udp_handle: Option<&crate::udp_fast::HostUdpSessionHandle>,
+    first_udp_sent_at: &mut Option<Instant>,
+    rolling_udp_unacked: &mut Option<(Instant, u64, u32)>,
+    writer_any_udp_acked: &std::sync::atomic::AtomicBool,
+    writer_first_udp_seq: &std::sync::atomic::AtomicU32,
+    writer_udp_demote_strikes: &std::sync::atomic::AtomicU8,
+    udp_video_demotion: &mut HostUdpDemotion,
+    writer_autonomous_demote_kf: &std::sync::atomic::AtomicBool,
+    writer_transport_switch_udp_kf: &std::sync::atomic::AtomicBool,
+    reason: &str,
+) -> Duration {
+    // S20 / fb_7b04c0e6 Poka-Yoke: ALWAYS clear `rx_confirmed` on every autonomous host UDP
+    // demotion so the host cannot unilaterally resume UDP video before the client finishes its
+    // matching 30s cooldown and re-confirms readiness via `PROBE(rx_confirmed=true)`.
+    if let Some(uh) = active_udp_handle {
+        uh.reset_rx_confirmed_on_demote();
+    }
+    let elapsed_ms = if writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed) {
+        rolling_udp_unacked
+            .map(|(t0, _, _)| t0.elapsed().as_millis())
+            .or_else(|| first_udp_sent_at.map(|t0| t0.elapsed().as_millis()))
+            .unwrap_or(0)
+    } else {
+        first_udp_sent_at
+            .map(|t0| t0.elapsed().as_millis())
+            .or_else(|| rolling_udp_unacked.map(|(t0, _, _)| t0.elapsed().as_millis()))
+            .unwrap_or(0)
+    };
+    *first_udp_sent_at = None;
+    *rolling_udp_unacked = None;
+    writer_any_udp_acked.store(false, std::sync::atomic::Ordering::Relaxed);
+    writer_first_udp_seq.store(0, std::sync::atomic::Ordering::Relaxed);
+    let strikes = saturating_inc_atomic_u8(writer_udp_demote_strikes);
+    // Align Strike-1 cooldown (`30s`) with Client `UDP_DEMOTE_STRIKE1_COOLDOWN_MS` (`30_000ms`)
+    // so the Host never exits cooldown 10s early and trips Strike 2 (`fb_7b04c0e6`).
+    let cooldown = host_udp_demote_cooldown(
+        strikes,
+        crate::p2p::subtransport::UDP_DEMOTE_STRIKE1_COOLDOWN_SECS,
+    );
+    *udp_video_demotion = HostUdpDemotion::Until(now + cooldown);
+    writer_transport_switch_udp_kf.store(false, std::sync::atomic::Ordering::Relaxed);
+    writer_autonomous_demote_kf.store(true, std::sync::atomic::Ordering::Relaxed);
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Warn,
+        "net.udp",
+        &format!(
+            "{reason} after {elapsed_ms}ms without client ACK; demoting UDP video to TCP for {}s (strikes={strikes}) and requesting IDR",
+            cooldown.as_secs()
+        ),
+    );
+    cooldown
 }
 
 #[derive(Default)]
@@ -4481,7 +4547,10 @@ fn process_inbound_video_ack(
             any_udp_frame_acked.store(false, std::sync::atomic::Ordering::Relaxed);
             first_udp_sent_seq.store(0, std::sync::atomic::Ordering::Relaxed);
             let next_strikes = saturating_inc_atomic_u8(udp_demote_strikes);
-            let cooldown = host_udp_demote_cooldown(next_strikes, 30);
+            let cooldown = host_udp_demote_cooldown(
+                next_strikes,
+                crate::p2p::subtransport::UDP_DEMOTE_STRIKE1_COOLDOWN_SECS,
+            );
             // S19: Client initiated this demotion (and already sent UdpStateSyncFrame if modern);
             // set `record_breaker_and_sync: false` so host does NOT bounce back a second strike!
             let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
@@ -4516,7 +4585,10 @@ fn process_inbound_video_ack(
                 any_udp_frame_acked.store(false, std::sync::atomic::Ordering::Relaxed);
                 first_udp_sent_seq.store(0, std::sync::atomic::Ordering::Relaxed);
                 let next_strikes = saturating_inc_atomic_u8(udp_demote_strikes);
-                let cooldown = host_udp_demote_cooldown(next_strikes, 30);
+                let cooldown = host_udp_demote_cooldown(
+                    next_strikes,
+                    crate::p2p::subtransport::UDP_DEMOTE_STRIKE1_COOLDOWN_SECS,
+                );
                 let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
                     duration: Some(cooldown),
                     record_breaker_and_sync: true,
@@ -4534,7 +4606,10 @@ fn process_inbound_video_ack(
         any_udp_frame_acked.store(false, std::sync::atomic::Ordering::Relaxed);
         first_udp_sent_seq.store(0, std::sync::atomic::Ordering::Relaxed);
         let next_strikes = saturating_inc_atomic_u8(udp_demote_strikes);
-        let cooldown = host_udp_demote_cooldown(next_strikes, 25);
+        let cooldown = host_udp_demote_cooldown(
+            next_strikes,
+            crate::p2p::subtransport::UDP_DEMOTE_STRIKE1_COOLDOWN_SECS,
+        );
         let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
             duration: Some(cooldown),
             record_breaker_and_sync: true,
@@ -9007,49 +9082,6 @@ async fn serve_krp_ws_stream(
     let writer_video_sent_tx = video_sent_tx.clone();
     let writer_handle = tokio::spawn(async move {
         #[allow(clippy::too_many_arguments)]
-        fn trigger_autonomous_udp_demotion(
-            now: Instant,
-            first_udp_sent_at: &mut Option<Instant>,
-            rolling_udp_unacked: &mut Option<(Instant, u64, u32)>,
-            writer_any_udp_acked: &std::sync::atomic::AtomicBool,
-            writer_first_udp_seq: &std::sync::atomic::AtomicU32,
-            writer_udp_demote_strikes: &std::sync::atomic::AtomicU8,
-            udp_video_demotion: &mut HostUdpDemotion,
-            writer_autonomous_demote_kf: &std::sync::atomic::AtomicBool,
-            writer_transport_switch_udp_kf: &std::sync::atomic::AtomicBool,
-            reason: &str,
-        ) {
-            let elapsed_ms = if writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed) {
-                rolling_udp_unacked
-                    .map(|(t0, _, _)| t0.elapsed().as_millis())
-                    .or_else(|| first_udp_sent_at.map(|t0| t0.elapsed().as_millis()))
-                    .unwrap_or(0)
-            } else {
-                first_udp_sent_at
-                    .map(|t0| t0.elapsed().as_millis())
-                    .or_else(|| rolling_udp_unacked.map(|(t0, _, _)| t0.elapsed().as_millis()))
-                    .unwrap_or(0)
-            };
-            *first_udp_sent_at = None;
-            *rolling_udp_unacked = None;
-            writer_any_udp_acked.store(false, std::sync::atomic::Ordering::Relaxed);
-            writer_first_udp_seq.store(0, std::sync::atomic::Ordering::Relaxed);
-            let strikes = saturating_inc_atomic_u8(writer_udp_demote_strikes);
-            let cooldown = host_udp_demote_cooldown(strikes, 20);
-            *udp_video_demotion = HostUdpDemotion::Until(now + cooldown);
-            writer_transport_switch_udp_kf.store(false, std::sync::atomic::Ordering::Relaxed);
-            writer_autonomous_demote_kf.store(true, std::sync::atomic::Ordering::Relaxed);
-            kuku_proto::record_diag(
-                kuku_proto::DiagLevel::Warn,
-                "net.udp",
-                &format!(
-                    "{reason} after {elapsed_ms}ms without client ACK; demoting UDP video to TCP for {}s (strikes={strikes}) and requesting IDR",
-                    cooldown.as_secs()
-                ),
-            );
-        }
-
-        #[allow(clippy::too_many_arguments)]
         async fn dispatch_video_to_media_pool(
             seq: u32,
             shared_payload: &Arc<Vec<u8>>,
@@ -9479,31 +9511,26 @@ async fn serve_krp_ws_stream(
                     duration,
                     record_breaker_and_sync,
                 }) => {
-                    if allow_reliable_udp_demote {
-                        // S20: Reset `rx_confirmed = false` when demoting so the host never blindly
-                        // blasts UDP frames before the controller finishes its cooldown and sends
-                        // a fresh `MtuBurstProbe` confirmation!
-                        if let Some(ref uh) = active_udp_handle {
-                            uh.reset_rx_confirmed_on_demote();
-                        }
-                        if let Some(sync_wire) = apply_host_writer_udp_demotion(
+                    if allow_reliable_udp_demote
+                        && let Some(sync_wire) = apply_host_writer_udp_demotion(
                             Instant::now(),
                             duration,
                             record_breaker_and_sync,
                             cur_net_epoch,
                             &writer_udp_circuit_breaker,
+                            active_udp_handle.as_deref(),
                             &mut udp_video_demotion,
                             &writer_transport_switch_udp_kf,
                             &writer_first_udp_seq,
                             &mut first_udp_sent_at,
                             &mut rolling_udp_unacked,
-                        ) && active_tx_cipher.is_some()
-                        {
-                            enqueue_ctrl_into_sched(
-                                &mut frame_sched,
-                                ServerCtrlOutbound::Binary(sync_wire),
-                            );
-                        }
+                        )
+                        && active_tx_cipher.is_some()
+                    {
+                        enqueue_ctrl_into_sched(
+                            &mut frame_sched,
+                            ServerCtrlOutbound::Binary(sync_wire),
+                        );
                     }
                 }
                 WriterAction::Ctrl(ServerCtrlOutbound::Close) => {
@@ -9753,6 +9780,7 @@ async fn serve_krp_ws_stream(
                         }
                         trigger_autonomous_udp_demotion(
                             t_send,
+                            active_udp_handle.as_deref(),
                             &mut first_udp_sent_at,
                             &mut rolling_udp_unacked,
                             &writer_any_udp_acked,
@@ -9784,6 +9812,7 @@ async fn serve_krp_ws_stream(
                         }
                         trigger_autonomous_udp_demotion(
                             t_send,
+                            active_udp_handle.as_deref(),
                             &mut first_udp_sent_at,
                             &mut rolling_udp_unacked,
                             &writer_any_udp_acked,
@@ -9969,6 +9998,7 @@ async fn serve_krp_ws_stream(
                             }
                             trigger_autonomous_udp_demotion(
                                 now,
+                                active_udp_handle.as_deref(),
                                 &mut first_udp_sent_at,
                                 &mut rolling_udp_unacked,
                                 &writer_any_udp_acked,
@@ -10001,6 +10031,7 @@ async fn serve_krp_ws_stream(
                         }
                         trigger_autonomous_udp_demotion(
                             now,
+                            active_udp_handle.as_deref(),
                             &mut first_udp_sent_at,
                             &mut rolling_udp_unacked,
                             &writer_any_udp_acked,
@@ -10041,6 +10072,7 @@ async fn serve_krp_ws_stream(
                             }
                             trigger_autonomous_udp_demotion(
                                 t_send,
+                                active_udp_handle.as_deref(),
                                 &mut first_udp_sent_at,
                                 &mut rolling_udp_unacked,
                                 &writer_any_udp_acked,
@@ -10072,6 +10104,7 @@ async fn serve_krp_ws_stream(
                             }
                             trigger_autonomous_udp_demotion(
                                 t_send,
+                                active_udp_handle.as_deref(),
                                 &mut first_udp_sent_at,
                                 &mut rolling_udp_unacked,
                                 &writer_any_udp_acked,
@@ -11125,7 +11158,9 @@ async fn serve_krp_ws_stream(
                                                         // S20: Align host cooldown with client's 30s
                                                         // demotion window (not 5s!) to eliminate 2.5s
                                                         // blind-send ping-pong oscillation.
-                                                        Some(Duration::from_secs(30))
+                                                        Some(Duration::from_secs(
+                                                            crate::p2p::subtransport::UDP_DEMOTE_STRIKE1_COOLDOWN_SECS,
+                                                        ))
                                                     },
                                                     record_breaker_and_sync: false,
                                                 },
@@ -40439,10 +40474,13 @@ mod tests {
         //    with `REASON_SUSTAINED_LOSS_DEMOTE` without tripping the breaker yet.
         let sync1_wire = apply_host_writer_udp_demotion(
             t0,
-            Some(Duration::from_secs(30)),
+            Some(Duration::from_secs(
+                crate::p2p::subtransport::UDP_DEMOTE_STRIKE1_COOLDOWN_SECS,
+            )),
             true,
             epoch,
             &breaker,
+            None,
             &mut udp_video_demotion,
             &writer_transport_switch_udp_kf,
             &writer_first_udp_seq,
@@ -40480,6 +40518,7 @@ mod tests {
             false,
             epoch,
             &breaker,
+            None,
             &mut udp_video_demotion,
             &writer_transport_switch_udp_kf,
             &writer_first_udp_seq,
@@ -40501,6 +40540,7 @@ mod tests {
             true,
             epoch,
             &breaker,
+            None,
             &mut udp_video_demotion,
             &writer_transport_switch_udp_kf,
             &writer_first_udp_seq,
@@ -40912,6 +40952,7 @@ mod tests {
                     record_breaker_and_sync,
                     7,
                     &breaker,
+                    None,
                     &mut host_demotion,
                     &writer_kf,
                     &first_udp_sent_seq,
@@ -41289,5 +41330,96 @@ mod tests {
         qos.arm_wan_p2p_or_overlay_slow_start(true);
         assert!(qos.has_live_rate_control());
         assert!(qos.target_bps <= 7_500_000.0 && qos.target_bps >= 5_000_000.0);
+    }
+
+    #[tokio::test]
+    async fn fb_7b04c0e6_autonomous_and_writer_udp_demotion_align_30s_cooldown_and_clear_rx_confirmed() {
+        let mux = crate::udp_fast::HostUdpMux::bind_matching(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+        )
+        .expect("bind loopback HostUdpMux");
+        let (key, _, _) = crate::udp_fast::generate_udp_session_key();
+        let (handle, _urx) = mux.register_session(&key).expect("register_session");
+        let peer: std::net::SocketAddr = "127.0.0.1:45678".parse().unwrap();
+        handle.preconfirm_peer(peer);
+        assert!(handle.is_active(), "preconfirmed handle must be active before demotion");
+
+        let t0 = Instant::now();
+        let mut first_udp_sent_at = Some(t0);
+        let mut rolling_udp_unacked = Some((t0, 100u64, 5u32));
+        let writer_any_udp_acked = std::sync::atomic::AtomicBool::new(true);
+        let writer_first_udp_seq = std::sync::atomic::AtomicU32::new(42);
+        let writer_udp_demote_strikes = std::sync::atomic::AtomicU8::new(0);
+        let mut udp_video_demotion = HostUdpDemotion::Active;
+        let writer_autonomous_demote_kf = std::sync::atomic::AtomicBool::new(false);
+        let writer_transport_switch_udp_kf = std::sync::atomic::AtomicBool::new(true);
+
+        // 1. Strike-1 autonomous demotion must match Client's 30s (`UDP_DEMOTE_STRIKE1_COOLDOWN_SECS`)
+        //    cooldown AND clear `rx_confirmed` so `handle.is_active()` immediately becomes `false`!
+        let cooldown = trigger_autonomous_udp_demotion(
+            t0,
+            Some(&handle),
+            &mut first_udp_sent_at,
+            &mut rolling_udp_unacked,
+            &writer_any_udp_acked,
+            &writer_first_udp_seq,
+            &writer_udp_demote_strikes,
+            &mut udp_video_demotion,
+            &writer_autonomous_demote_kf,
+            &writer_transport_switch_udp_kf,
+            "host mid-session UDP video stalled",
+        );
+        assert_eq!(
+            cooldown,
+            Duration::from_secs(crate::p2p::subtransport::UDP_DEMOTE_STRIKE1_COOLDOWN_SECS)
+        );
+        assert!(
+            cooldown >= Duration::from_secs(30),
+            "Strike-1 autonomous cooldown must be >= 30s to match Client 30_000ms cooldown"
+        );
+        assert!(
+            !udp_video_demotion.is_udp_allowed_for_epoch(t0 + Duration::from_secs(20), 1),
+            "Host must NOT unilaterally re-allow UDP at +20s while Client is still in 30s cooldown"
+        );
+        assert!(
+            !udp_video_demotion.is_udp_allowed_for_epoch(t0 + Duration::from_secs(29), 1),
+            "Host must remain demoted at +29s"
+        );
+        assert!(
+            udp_video_demotion.is_udp_allowed_for_epoch(t0 + Duration::from_secs(30), 1),
+            "Host cooldown unlocks at +30s in lockstep with Client"
+        );
+        assert!(
+            !handle.is_active(),
+            "trigger_autonomous_udp_demotion MUST reset rx_confirmed so Host never blasts UDP before fresh Client PROBE"
+        );
+        assert!(writer_autonomous_demote_kf.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!writer_transport_switch_udp_kf.load(std::sync::atomic::Ordering::Relaxed));
+
+        // 2. Re-confirming peer (simulating fresh Client PROBE after cooldown) re-activates UDP,
+        //    and `apply_host_writer_udp_demotion` also clears `rx_confirmed` unconditionally.
+        handle.preconfirm_peer(peer);
+        assert!(handle.is_active());
+        let breaker = crate::p2p::subtransport::UdpEpochCircuitBreaker::new(1);
+        let _ = apply_host_writer_udp_demotion(
+            t0 + Duration::from_secs(35),
+            Some(Duration::from_secs(
+                crate::p2p::subtransport::UDP_DEMOTE_STRIKE1_COOLDOWN_SECS,
+            )),
+            true,
+            1,
+            &breaker,
+            Some(&handle),
+            &mut udp_video_demotion,
+            &writer_transport_switch_udp_kf,
+            &writer_first_udp_seq,
+            &mut first_udp_sent_at,
+            &mut rolling_udp_unacked,
+        );
+        assert!(
+            !handle.is_active(),
+            "apply_host_writer_udp_demotion MUST unconditionally clear rx_confirmed"
+        );
     }
 }

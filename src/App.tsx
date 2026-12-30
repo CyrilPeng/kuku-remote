@@ -537,8 +537,11 @@ import {
   evaluateSmartClipboardEntrySync,
   formatClipboardRelativeAge,
   isAgeWithinFreshnessWindow,
+  isLinuxDesktopClient,
   MAX_CLIPBOARD_IMAGE_PNG_BYTES,
   resolveClipboardAgeMs,
+  shouldReadLocalClipboardOnStageBlur,
+  shouldRunFocusSmartClipboardReconcile,
   shouldShowAutoClipSyncedToast,
   shouldSkipDuplicateRemoteClipboardText,
 } from "./utils/smartClipboard";
@@ -2779,6 +2782,24 @@ export default function App() {
   const lastPreSyncedClipFingerprintRef = useRef<string>("");
   const lastSmartReconciledSigRef = useRef<string>("");
   const smartReconcileInFlightRef = useRef<boolean>(false);
+  const localClipIoInFlightCountRef = useRef<number>(0);
+  const lastLocalClipIoDoneAtRef = useRef<number>(0);
+  const trackLocalClipboardIo = useCallback(async <T,>(op: () => Promise<T>): Promise<T> => {
+    localClipIoInFlightCountRef.current += 1;
+    try {
+      return await op();
+    } finally {
+      localClipIoInFlightCountRef.current = Math.max(0, localClipIoInFlightCountRef.current - 1);
+      lastLocalClipIoDoneAtRef.current = Date.now();
+    }
+  }, []);
+  const isLinuxDesktopClientNow = useCallback((): boolean => {
+    return isLinuxDesktopClient(
+      flavorInfoRef.current?.os_platform ??
+        (typeof navigator !== "undefined" ? navigator.platform : ""),
+      typeof navigator !== "undefined" ? navigator.userAgent : ""
+    );
+  }, []);
   const lastStageBlurSnapshotRef = useRef<{ blurredAtMs: number; localSig: string } | null>(null);
   const lastBlurRemotePullAtRef = useRef<number>(0);
   const pasteSyncInFlightRef = useRef<boolean>(false);
@@ -8335,7 +8356,9 @@ export default function App() {
       const MAX_CONTEXT_MENU_CLIPBOARD_BYTES = 50 * 1024 * 1024; // 50 MiB
       preSyncClipInFlightRef.current = true;
       try {
-        const bundle = await remoteApi.readLocalClipboardBundle(true, host.host_id, false);
+        const bundle = await trackLocalClipboardIo(() =>
+          remoteApi.readLocalClipboardBundle(true, host.host_id, false)
+        );
         if (bundle.kind === "empty") return;
         if (
           remoteClipboardOwnedRef.current &&
@@ -8399,7 +8422,7 @@ export default function App() {
         preSyncClipInFlightRef.current = false;
       }
     },
-    [computeLocalClipFingerprint, notifyClipboardSyncError]
+    [computeLocalClipFingerprint, notifyClipboardSyncError, trackLocalClipboardIo]
   );
 
   const computeFastTextHash = useCallback((text: string): string => {
@@ -8419,7 +8442,17 @@ export default function App() {
       if (!host?.connected || !target) return;
       if (target.capabilities?.transfer?.clipboard_sync === false) return;
       if (smartReconcileInFlightRef.current) {
-        pendingSmartReconcileRetryRef.current = true;
+        const allowPendingRetry =
+          !isLinuxDesktopClientNow() ||
+          shouldRunFocusSmartClipboardReconcile({
+            isLinuxDesktop: true,
+            nowMs: Date.now(),
+            lastClipIoDoneAtMs: lastLocalClipIoDoneAtRef.current,
+            clipIoInFlight: localClipIoInFlightCountRef.current > 0,
+          });
+        if (allowPendingRetry) {
+          pendingSmartReconcileRetryRef.current = true;
+        }
         return;
       }
       if (pasteSyncInFlightRef.current || preSyncClipInFlightRef.current) {
@@ -8442,7 +8475,9 @@ export default function App() {
           return;
         }
         const [localRes, remoteRes] = await Promise.allSettled([
-          remoteApi.readLocalClipboardBundle(true, host.host_id, false),
+          trackLocalClipboardIo(() =>
+            remoteApi.readLocalClipboardBundle(true, host.host_id, false)
+          ),
           remoteApi.getRemoteClipboardBundle(target.id, host.host_id, false),
         ]);
         if (activeHostIdRef.current && activeHostIdRef.current !== host.host_id) {
@@ -8565,9 +8600,8 @@ export default function App() {
             return;
           }
           setPendingRemoteClipboardBanner(null);
-          const res = await remoteApi.writeLocalClipboardImage(
-            decision.imagePngBase64,
-            host.host_id
+          const res = await trackLocalClipboardIo(() =>
+            remoteApi.writeLocalClipboardImage(decision.imagePngBase64, host.host_id)
           );
           if (res.written > 0 || (res.seq > 0 && res.imageSha256)) {
             lastSmartReconciledSigRef.current = decision.signature;
@@ -8651,7 +8685,9 @@ export default function App() {
           setPendingRemoteClipboardBanner(null);
           const writeTask = localClipboardWritePromiseRef.current
             .catch(() => {})
-            .then(() => copyTextSafe(decision.text, host.host_id));
+            .then(() =>
+              trackLocalClipboardIo(() => copyTextSafe(decision.text, host.host_id))
+            );
           localClipboardWritePromiseRef.current = writeTask;
           const ok = await writeTask;
           if (!ok) {
@@ -8671,8 +8707,9 @@ export default function App() {
             return;
           }
           if (ok) {
-            void remoteApi
-              .readLocalClipboardBundle(false, null, false)
+            void trackLocalClipboardIo(() =>
+              remoteApi.readLocalClipboardBundle(false, null, false)
+            )
               .then((b) => {
                 if (b.seq > 0) {
                   lastLocalSeqAtRemoteCopyRef.current = b.seq;
@@ -8737,13 +8774,30 @@ export default function App() {
         smartReconcileInFlightRef.current = false;
         if (pendingSmartReconcileRetryRef.current) {
           pendingSmartReconcileRetryRef.current = false;
-          queueMicrotask(() => {
-            void reconcileSmartClipboardRef.current?.();
-          });
+          const allowRetry =
+            !isLinuxDesktopClientNow() ||
+            shouldRunFocusSmartClipboardReconcile({
+              isLinuxDesktop: true,
+              nowMs: Date.now(),
+              lastClipIoDoneAtMs: lastLocalClipIoDoneAtRef.current,
+              clipIoInFlight: localClipIoInFlightCountRef.current > 0,
+            });
+          if (allowRetry) {
+            queueMicrotask(() => {
+              void reconcileSmartClipboardRef.current?.();
+            });
+          }
         }
       }
     },
-    [computeFastTextHash, computeLocalClipFingerprint, notifyClipboardSyncError, showToast]
+    [
+      computeFastTextHash,
+      computeLocalClipFingerprint,
+      isLinuxDesktopClientNow,
+      notifyClipboardSyncError,
+      showToast,
+      trackLocalClipboardIo,
+    ]
   );
   reconcileSmartClipboardRef.current = reconcileSmartClipboard;
 
@@ -8766,10 +8820,12 @@ export default function App() {
       );
       try {
         if (target.capabilities?.transfer?.clipboard_sync !== false) {
-          const bundle = await remoteApi.readLocalClipboardBundle(
-            true,
-            host.host_id,
-            Boolean(clipboardFileSyncEnabledRef.current)
+          const bundle = await trackLocalClipboardIo(() =>
+            remoteApi.readLocalClipboardBundle(
+              true,
+              host.host_id,
+              Boolean(clipboardFileSyncEnabledRef.current)
+            )
           );
           const fp = computeLocalClipFingerprint(host.host_id, bundle);
           const alreadyPreSynced = Boolean(fp && fp === lastPreSyncedClipFingerprintRef.current);
@@ -8887,6 +8943,7 @@ export default function App() {
       notifyClipboardSyncError,
       sendTargetPasteCombo,
       showToast,
+      trackLocalClipboardIo,
       waitForStageHostReconnect,
     ]
   );
@@ -8917,9 +8974,9 @@ export default function App() {
           }
           let localMatches = lastLocalClipboardTextRef.current === text;
           if (prevApplied && remoteSeq > prevApplied.seq && prevApplied.hash === textHash) {
-            const liveLocal = await remoteApi
-              .readLocalClipboardBundle(false, null, false)
-              .catch(() => null);
+            const liveLocal = await trackLocalClipboardIo(() =>
+              remoteApi.readLocalClipboardBundle(false, null, false)
+            ).catch(() => null);
             localMatches = liveLocal?.kind === "text" && liveLocal.text === text;
           }
           if (
@@ -8950,7 +9007,7 @@ export default function App() {
             }
             return false;
           }
-          const ok = await copyTextSafe(text, sourceHostId);
+          const ok = await trackLocalClipboardIo(() => copyTextSafe(text, sourceHostId));
           if (!ok) return false;
           // Advance seq and applied-text markers only after copyTextSafe succeeds
           const nextApplied = {
@@ -8982,7 +9039,9 @@ export default function App() {
             lastSmartReconciledSigRef.current =
               remoteSeq > 0 ? `R>${remoteSeq}:${textSig}` : `R>${textSig}`;
           }
-          const b = await remoteApi.readLocalClipboardBundle(false, null, false).catch(() => null);
+          const b = await trackLocalClipboardIo(() =>
+            remoteApi.readLocalClipboardBundle(false, null, false)
+          ).catch(() => null);
           if (b && b.seq > 0 && sourceHostId && activeHostIdRef.current === sourceHostId) {
             lastLocalSeqAtRemoteCopyRef.current = b.seq;
             lastSyncedLocalClipSeqRef.current = b.seq;
@@ -9017,7 +9076,7 @@ export default function App() {
       }
       return true;
     },
-    [computeFastTextHash, computeLocalClipFingerprint, showToast]
+    [computeFastTextHash, computeLocalClipFingerprint, showToast, trackLocalClipboardIo]
   );
 
   const flushDeactivatedHostClipboardOnSwitch = useCallback(
@@ -9162,9 +9221,9 @@ export default function App() {
             autoClipboardRef.current &&
             !isMobileClient()
           ) {
-            const res = await remoteApi.writeLocalClipboardImage(
-              rb.imagePngBase64,
-              host.host_id
+            const imagePngBase64 = rb.imagePngBase64;
+            const res = await trackLocalClipboardIo(() =>
+              remoteApi.writeLocalClipboardImage(imagePngBase64, host.host_id)
             );
             if (res.written > 0 || (res.seq > 0 && res.imageSha256)) {
               if (rb.seq > 0) {
@@ -9222,7 +9281,12 @@ export default function App() {
       const initialTid = window.setTimeout(() => void pollOnce(0), 160);
       copyPollTimersByHostRef.current.set(host.host_id, initialTid);
     },
-    [computeLocalClipFingerprint, enqueueLocalClipboardTextWrite, showToast]
+    [
+      computeLocalClipFingerprint,
+      enqueueLocalClipboardTextWrite,
+      showToast,
+      trackLocalClipboardIo,
+    ]
   );
 
   const completeRemoteFileDragToLocal = useCallback(
@@ -12504,7 +12568,9 @@ export default function App() {
         return;
       }
       try {
-        const local = await remoteApi.readLocalClipboardBundle(true, null, false);
+        const local = await trackLocalClipboardIo(() =>
+          remoteApi.readLocalClipboardBundle(true, null, false)
+        );
         const localUnchanged =
           local.kind === "empty" ||
           (local.seq > 0 &&
@@ -12526,9 +12592,9 @@ export default function App() {
         ) {
           return;
         }
-        const localAfter = await remoteApi
-          .readLocalClipboardBundle(false, null, false)
-          .catch(() => null);
+        const localAfter = await trackLocalClipboardIo(() =>
+          remoteApi.readLocalClipboardBundle(false, null, false)
+        ).catch(() => null);
         if (
           activeHostIdRef.current !== host.host_id ||
           lastStageBlurSnapshotRef.current?.blurredAtMs !== blurredAtMs
@@ -12584,9 +12650,9 @@ export default function App() {
             }
           }
         } else if (rb.kind === "image" && rb.imagePngBase64 && rb.seq > prevSyncedSeq) {
-          const res = await remoteApi.writeLocalClipboardImage(
-            rb.imagePngBase64,
-            host.host_id
+          const imagePngBase64 = rb.imagePngBase64;
+          const res = await trackLocalClipboardIo(() =>
+            remoteApi.writeLocalClipboardImage(imagePngBase64, host.host_id)
           );
           if (res.written > 0 || (res.seq > 0 && res.imageSha256)) {
             lastSyncedRemoteClipSeqByHostRef.current.set(host.host_id, rb.seq);
@@ -12644,10 +12710,13 @@ export default function App() {
     };
 
     const captureBlurClipboardSnapshot = () => {
+      const mobileClient = isMobileClient();
+      const remoteIsLinuxDesktop =
+        activeTargetObjRef.current?.capabilities?.node_kind === "linux_desktop";
       const shouldPullLinuxRemote =
         autoClipboardRef.current &&
-        !isMobileClient() &&
-        activeTargetObjRef.current?.capabilities?.node_kind === "linux_desktop" &&
+        !mobileClient &&
+        remoteIsLinuxDesktop &&
         activeTargetObjRef.current?.capabilities?.transfer?.clipboard_sync !== false;
       if (
         shouldPullLinuxRemote &&
@@ -12657,15 +12726,30 @@ export default function App() {
         return;
       }
       const blurredAtMs = Date.now();
-      lastStageBlurSnapshotRef.current = {
-        blurredAtMs,
-        localSig: lastStageBlurSnapshotRef.current?.localSig ?? "",
-      };
+      const clipIoInFlight = localClipIoInFlightCountRef.current > 0;
+      const allowBlurClipboardRead = shouldReadLocalClipboardOnStageBlur({
+        isLinuxDesktop: isLinuxDesktopClientNow(),
+        isMobile: mobileClient,
+        remoteIsLinuxDesktop,
+        nowMs: blurredAtMs,
+        lastClipIoDoneAtMs: lastLocalClipIoDoneAtRef.current,
+        clipIoInFlight,
+      });
+      if (!clipIoInFlight && (allowBlurClipboardRead || mobileClient)) {
+        lastStageBlurSnapshotRef.current = {
+          blurredAtMs,
+          localSig: lastStageBlurSnapshotRef.current?.localSig ?? "",
+        };
+      }
+      if (!allowBlurClipboardRead) {
+        return;
+      }
       if (shouldPullLinuxRemote) {
         void syncRemoteClipboardOnBlur(blurredAtMs);
-      } else if (!isMobileClient()) {
-        void remoteApi
-          .readLocalClipboardBundle(true, null, false)
+      } else if (!mobileClient) {
+        void trackLocalClipboardIo(() =>
+          remoteApi.readLocalClipboardBundle(true, null, false)
+        )
           .then((b) => {
             if (lastStageBlurSnapshotRef.current?.blurredAtMs === blurredAtMs) {
               lastStageBlurSnapshotRef.current = {
@@ -12678,10 +12762,23 @@ export default function App() {
       }
     };
 
-    const onStageWindowFocus = () => {
-      if (autoClipboardRef.current) {
-        void reconcileSmartClipboard();
+    const runGuardedFocusReconcile = () => {
+      if (!autoClipboardRef.current) return;
+      if (
+        !shouldRunFocusSmartClipboardReconcile({
+          isLinuxDesktop: isLinuxDesktopClientNow(),
+          nowMs: Date.now(),
+          lastClipIoDoneAtMs: lastLocalClipIoDoneAtRef.current,
+          clipIoInFlight: localClipIoInFlightCountRef.current > 0,
+        })
+      ) {
+        return;
       }
+      void reconcileSmartClipboard();
+    };
+
+    const onStageWindowFocus = () => {
+      runGuardedFocusReconcile();
     };
     const onStageWindowBlur = () => {
       captureBlurClipboardSnapshot();
@@ -12689,9 +12786,7 @@ export default function App() {
     const onDocVisibilityChange = () => {
       if (typeof document === "undefined") return;
       if (document.visibilityState === "visible") {
-        if (autoClipboardRef.current) {
-          void reconcileSmartClipboard();
-        }
+        runGuardedFocusReconcile();
       } else {
         captureBlurClipboardSnapshot();
       }
@@ -12715,7 +12810,9 @@ export default function App() {
     computeFastTextHash,
     computeLocalClipFingerprint,
     enqueueLocalClipboardTextWrite,
+    isLinuxDesktopClientNow,
     reconcileSmartClipboard,
+    trackLocalClipboardIo,
   ]);
 
   useLayoutEffect(() => {
@@ -22845,8 +22942,9 @@ export default function App() {
           });
         }
       } else if (isImageEvent) {
-        void remoteApi
-          .writeLocalClipboardImage(rawImg, effectiveHostId ?? null)
+        void trackLocalClipboardIo(() =>
+          remoteApi.writeLocalClipboardImage(rawImg, effectiveHostId ?? null)
+        )
           .then((res) => {
             if (res.written > 0 || (res.seq > 0 && res.imageSha256)) {
               if (!eventHostId || eventHostId === activeHostIdRef.current) {
@@ -22916,7 +23014,7 @@ export default function App() {
       unlistenDragDlProgress?.();
       unlistenFileTransferProgress?.();
     };
-  }, [activeHost?.connected, transferHost?.connected, activeSection, computeLocalClipFingerprint, enqueueLocalClipboardTextWrite, handleDroppedNativePaths, isMobileUi, showToast, windowView.kind]);
+  }, [activeHost?.connected, transferHost?.connected, activeSection, computeLocalClipFingerprint, enqueueLocalClipboardTextWrite, handleDroppedNativePaths, isMobileUi, showToast, trackLocalClipboardIo, windowView.kind]);
 
   // Multi-window clipboard relay: when another window (or local app) updates local OS clipboard,
   // reconcile the currently active & focused stage window (ignoring echoes from the same host).

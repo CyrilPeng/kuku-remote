@@ -27,8 +27,10 @@ use kuku_proto::wire::{
 };
 use kuku_remote::h264_vt::{
     H264SpsCropPatchOutcome, VideoCompressionEffort, WinMftMediaTypeFallbackStage,
-    calc_h264_q_values, compute_win_mft_static_refinement_rate_override_for_vendor,
+    annex_b_has_h264_idr, calc_h264_q_values,
+    compute_win_mft_static_refinement_rate_override_for_vendor,
     copy_packed_nv12_padded_into_strided, effective_win_hw_qp_max_for_step,
+    extract_sps_pps_from_annex_b, normalize_mf_h264_annex_b_with_clean_point,
     patch_h264_sps_frame_crop_for_visible_dims_detailed, resolve_win_mft_quality_vs_speed,
     rgba_to_nv12_padded_strided_into_slice, win_mft_is_legacy_intel_igpu,
 };
@@ -1355,4 +1357,91 @@ fn issue_131_multi_session_cursor_capture_or_aggregation() {
     assert!(removed_a);
     assert!(!still_on_after_a);
     assert!(!agg.is_enabled());
+}
+
+#[test]
+fn fb_7b04c0e6_strict_h264_idr_truth_and_nvenc_level_pin_reconfig_invariants() {
+    // 1. Strict `NAL 5` IDR scanner (`annex_b_has_h264_idr`):
+    assert!(!annex_b_has_h264_idr(&[]));
+    assert!(!annex_b_has_h264_idr(&[0, 0, 1]));
+    assert!(!annex_b_has_h264_idr(&[0, 0, 0, 1]));
+    assert!(!annex_b_has_h264_idr(&[0, 0, 0, 1, 0x41, 0x9a, 0x22]));
+    assert!(!annex_b_has_h264_idr(&[
+        0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2a, // SPS
+        0, 0, 0, 1, 0x68, 0xee, 0x3c, 0xb0, // PPS
+        0, 0, 0, 1, 0x41, 0x9a, 0x22, // non-IDR I/P slice (NAL 1)
+    ]));
+    assert!(annex_b_has_h264_idr(&[0, 0, 1, 0x65, 0x88]));
+    assert!(annex_b_has_h264_idr(&[0, 0, 0, 1, 0x25, 0x88]));
+    assert!(annex_b_has_h264_idr(&[
+        0, 0, 0, 1, 0x09, 0xf0, // AUD
+        0, 0, 1, 0x67, 0x64, 0x00, 0x2a, // SPS
+        0, 0, 1, 0x68, 0xee, 0x3c, 0xb0, // PPS
+        0, 0, 0, 1, 0x65, 0x88, 0x80, // IDR (NAL 5)
+    ]));
+
+    // 2. Non-IDR `NAL 1` recovery I-frame (even with `CleanPoint = 1` or inline SPS/PPS) MUST
+    //    NEVER be labeled `is_keyframe = true`, while genuine `NAL 5` IDR IS labeled
+    //    `is_keyframe = true` with cached SPS/PPS prepended automatically.
+    let mut sps = Vec::new();
+    let mut pps = Vec::new();
+    let seq_hdr = [
+        0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2a, // SPS (level_idc = 0x2a / L4.2)
+        0, 0, 0, 1, 0x68, 0xee, 0x3c, 0xb0, // PPS
+    ];
+    extract_sps_pps_from_annex_b(&seq_hdr, &mut sps, &mut pps);
+    assert_eq!(sps, vec![0x67, 0x64, 0x00, 0x2a]);
+    assert_eq!(pps, vec![0x68, 0xee, 0x3c, 0xb0]);
+
+    let non_idr_clean_pt = [0, 0, 0, 1, 0x41, 0x9a, 0x55];
+    let (cp_out, cp_is_kf) =
+        normalize_mf_h264_annex_b_with_clean_point(&non_idr_clean_pt, &mut sps, &mut pps, true)
+            .expect("NAL 1 access unit");
+    assert!(
+        !cp_is_kf,
+        "fb_7b04c0e6 regression: non-IDR NAL 1 with CleanPoint=1 must NEVER set is_keyframe=true"
+    );
+    assert!(!annex_b_has_h264_idr(&cp_out));
+    assert!(
+        cp_out.starts_with(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2a, 0, 0, 0, 1, 0x68]),
+        "recovery slice retains cached SPS/PPS prefix"
+    );
+
+    let non_idr_with_sps = [
+        0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2a,
+        0, 0, 0, 1, 0x68, 0xee, 0x3c, 0xb0,
+        0, 0, 0, 1, 0x41, 0x9a, 0x55,
+    ];
+    let (_, non_idr_sps_kf) =
+        normalize_mf_h264_annex_b_with_clean_point(&non_idr_with_sps, &mut sps, &mut pps, false)
+            .expect("SPS+PPS+NAL1 access unit");
+    assert!(!non_idr_sps_kf);
+
+    let bare_idr = [0, 0, 0, 1, 0x65, 0x88, 0x80];
+    let (idr_out, idr_is_kf) =
+        normalize_mf_h264_annex_b_with_clean_point(&bare_idr, &mut sps, &mut pps, false)
+            .expect("bare IDR access unit");
+    assert!(idr_is_kf, "genuine NAL 5 IDR must be marked is_keyframe=true");
+    assert!(annex_b_has_h264_idr(&idr_out));
+    assert!(
+        idr_out.starts_with(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2a, 0, 0, 0, 1, 0x68]),
+        "bare IDR must prepend cached SPS+PPS"
+    );
+
+    // 3. Source invariants on `nvenc_abi.rs` and `win_enc/nvenc_d3d11.rs` (also unit-tested
+    //    directly in `nvenc_abi::tests::fb_7b04c0e6_nvenc_pinned_h264_level_and_reconfig_force_idr_flags`):
+    let nvenc_abi_rs = include_str!("../src/nvenc_abi.rs");
+    assert!(
+        nvenc_abi_rs.contains("pub fn nvenc_pinned_h264_level(")
+            && nvenc_abi_rs.contains("self.words[1] = level;"),
+        "fb_7b04c0e6 regression: nvenc_abi.rs must pin NV_ENC_CONFIG_H264.level (words[1])"
+    );
+    let nvenc_d3d11_rs = include_str!("../src/win_enc/nvenc_d3d11.rs");
+    assert!(
+        nvenc_d3d11_rs.contains("pending_fps_reconfig")
+            && nvenc_d3d11_rs.contains("nvenc_reconfig_flags(force_reset_with_idr, fps_changed)")
+            && nvenc_d3d11_rs.contains("reconfig_forced_idr")
+            && nvenc_d3d11_rs.contains("annex_b_has_h264_idr("),
+        "fb_7b04c0e6 regression: nvenc_d3d11.rs must force IDR on FPS reconfigure and enforce strict NAL 5 H.264 IDR truth"
+    );
 }
