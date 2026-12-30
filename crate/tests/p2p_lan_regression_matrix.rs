@@ -927,9 +927,9 @@ async fn tc_067_pre_frame0_oneway_udp_blackhole_sends_single_demote_flag_with_ze
     // Wait for `pre-first-frame UDP blackhole` to fire on `is_pre_frame0_cold`.
     // During this window, `FaultHostBackend` suppresses frames so `first_udp_seq == 0`,
     // `last_frag_ms == 0`, and `tcp_frames_rx == 0`!
-    // macOS hosts intentionally allow ~6s (`18 * 330ms`) for headless CGVirtualDisplay + SCK
-    // cold-start before declaring a UDP blackhole (fb_eb94befc RC4), while non-macOS stays ~3.3s.
-    let wait_secs = if cfg!(target_os = "macos") { 9 } else { 5 };
+    // `FaultHostBackend::host_identity()` unconditionally reports `"macos"` on every test runner OS,
+    // which triggers the ~6s (`18 * 330ms`) headless CGVirtualDisplay + SCK cold-start guard (fb_eb94befc RC4).
+    let wait_secs = 9;
     tokio::time::timeout(Duration::from_secs(wait_secs), async {
         loop {
             let snap = kuku_proto::get_diagnostic_log_snapshot(200, false, false);
