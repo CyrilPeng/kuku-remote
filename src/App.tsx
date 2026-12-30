@@ -160,6 +160,7 @@ import {
   clientToRemoteNorm,
   computeTrackpadDelta,
   DEFAULT_VIEWPORT,
+  dispatchAndroidMouseWheel,
   isViewportPannable,
   loadDesktopTouchMode,
   normalizeDesktopWheel,
@@ -18317,6 +18318,21 @@ export default function App() {
       cancelAnimationFrame(rafId);
     };
   }, [gamepadConnected, streamShouldRun, activeHostId, activeHostConnected]);
+
+  useEffect(() => {
+    if (!isAndroidMobile || !activeIsDesktop || !activeHost?.connected || viewOnlyMode) return;
+    const win = window as Window & {
+      __kukuOnNativeMouseWheel?: (x: number, y: number, horizontal: number, vertical: number) => boolean;
+    };
+    win.__kukuOnNativeMouseWheel = (x, y, horizontal, vertical) => {
+      const stage = stageWrapRef.current;
+      if (!stage || viewOnlyModeRef.current) return false;
+      return dispatchAndroidMouseWheel(stage, x, y, horizontal, vertical);
+    };
+    return () => {
+      delete win.__kukuOnNativeMouseWheel;
+    };
+  }, [isAndroidMobile, activeIsDesktop, activeHost?.connected, viewOnlyMode]);
 
   const handleCanvasWheel = useCallback(
     (e: React.WheelEvent<HTMLElement>) => {
