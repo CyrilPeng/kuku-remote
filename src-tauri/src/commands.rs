@@ -817,10 +817,22 @@ fn finalize_peer_id_connect(
     client: std::sync::Arc<KrpRemoteClient>,
     transport_kind: TransportPathKind,
     lease_meta: (Option<String>, Option<kuku_proto::MeshNodeSummary>),
-    effective_code_hint: &str,
+    peer_target: &str,
     pin_opt: &mut Option<String>,
 ) -> Result<ConnectedHostView, String> {
     let (direct_addr_for_lease, matched_mesh) = lease_meta;
+    // A short peer code is a routing hint, not the identity of the retained session.
+    let by_host_id = is_host_device_id(peer_target);
+    if by_host_id
+        && kuku_remote::is_current_connect_auto_reconnect()
+        && !client.host_id.eq_ignore_ascii_case(peer_target)
+    {
+        client.disconnect();
+        if let Some(p) = pin_opt.as_mut() {
+            kuku_remote::zeroize_string(p);
+        }
+        return Err("reconnect_host_mismatch".into());
+    }
     if client.host_id == state.device_id {
         client.disconnect();
         if let Some(p) = pin_opt.as_mut() {
@@ -845,10 +857,10 @@ fn finalize_peer_id_connect(
         transport_kind,
         client.cached_policy(),
     );
-    let effective_code = if effective_code_hint.is_empty() {
+    let effective_code = if by_host_id || peer_target.is_empty() {
         kuku_proto::derive_peer_code(&client.host_id)
     } else {
-        effective_code_hint.to_owned()
+        peer_target.to_owned()
     };
     let bm_addr = format_bookmark_addr_for_connection(
         transport_kind,
@@ -968,7 +980,7 @@ fn push_unique_direct_endpoint(
 async fn try_direct_lan_peer_connect_by_code(
     raw_trimmed: &str,
     clean_code: &str,
-    effective_code_hint: &str,
+    peer_target: &str,
     local_client_name: &str,
     enforce_lan_policy: bool,
     allow_overlay: bool,
@@ -1110,7 +1122,7 @@ async fn try_direct_lan_peer_connect_by_code(
                     client,
                     TransportPathKind::DirectP2p,
                     (Some(lease_addr), None),
-                    effective_code_hint,
+                    peer_target,
                     pin_opt,
                 ) {
                     Ok(view) => return DirectLanPeerLookupOutcome::Connected(Box::new(view)),
@@ -1175,10 +1187,11 @@ async fn connect_private_cloud_peer_id_inner(
         && let Ok(map) = state.clients.lock()
         && let Some(c) = map.values().find(|c| {
             c.is_connected()
-                && ((!clean_code.is_empty()
-                    && kuku_proto::derive_peer_code(&c.host_id) == clean_code)
-                    || c.host_id.eq_ignore_ascii_case(raw_trimmed)
-                    || c.host_id == clean_code)
+                && (c.host_id.eq_ignore_ascii_case(raw_trimmed)
+                    || (!is_host_id
+                        && !clean_code.is_empty()
+                        && (kuku_proto::derive_peer_code(&c.host_id) == clean_code
+                            || c.host_id == clean_code)))
         })
     {
         kuku_remote_backend::ops::ensure_not_circular_control_target(&state, &c.host_id)?;
@@ -1276,7 +1289,7 @@ async fn connect_private_cloud_peer_id_attempt(
 ) -> Result<ConnectedHostView, String> {
     let local_client_name = crate::resolve_local_device_name(&state.data_dir);
     let allow_overlay = !state.is_lan_only_mode() || state.is_lan_allow_overlay_mesh();
-    let effective_code_hint = if is_host_id { "" } else { clean_code };
+    let peer_target = if is_host_id { raw_trimmed } else { clean_code };
 
     let active_sh_opt = resolve_preferred_self_hosted_relay(state, None);
 
@@ -1438,7 +1451,7 @@ async fn connect_private_cloud_peer_id_attempt(
                 client,
                 transport_kind,
                 (None, Some(matched)),
-                effective_code_hint,
+                peer_target,
                 pin_opt,
             );
         } else if active_sh_opt.is_none() {
@@ -1446,7 +1459,7 @@ async fn connect_private_cloud_peer_id_attempt(
             match try_direct_lan_peer_connect_by_code(
                 raw_trimmed,
                 clean_code,
-                effective_code_hint,
+                peer_target,
                 &local_client_name,
                 false,
                 allow_overlay,
@@ -1473,7 +1486,7 @@ async fn connect_private_cloud_peer_id_attempt(
         match try_direct_lan_peer_connect_by_code(
             raw_trimmed,
             clean_code,
-            effective_code_hint,
+            peer_target,
             &local_client_name,
             false,
             allow_overlay,
@@ -1529,7 +1542,7 @@ async fn connect_private_cloud_peer_id_attempt(
                 match try_direct_lan_peer_connect_by_code(
                     raw_trimmed,
                     clean_code,
-                    effective_code_hint,
+                    peer_target,
                     &local_client_name,
                     false,
                     allow_overlay,
@@ -1557,7 +1570,7 @@ async fn connect_private_cloud_peer_id_attempt(
         client,
         transport_kind,
         (lease_addr, None),
-        effective_code_hint,
+        peer_target,
         pin_opt,
     )
 }
@@ -2131,7 +2144,94 @@ async fn reset_remote_network_stack_inner(
         });
     }
     state.cloud.reconnect_now();
+    #[cfg(target_os = "android")]
+    if only_if_changed
+        && let Some(host) = evict_host_id.as_deref()
+    {
+        recheck_android_wan_session(&state, host, cur_hash).await;
+    }
     Ok(true)
+}
+
+#[cfg(target_os = "android")]
+async fn recheck_android_wan_session(state: &RemoteAppState, host: &str, nic_hash: u64) {
+    let Some(client) = state
+        .clients
+        .lock()
+        .ok()
+        .and_then(|map| map.get(host).cloned())
+    else {
+        return;
+    };
+    if !client.is_connected()
+        || client.direct_network() != Some(kuku_remote::DirectNetwork::Wan)
+        || client.has_disruptive_live_workloads()
+    {
+        return;
+    }
+    // A normal control ping is sent every 2 s. Leave recently responsive sessions alone.
+    const STALE_MS: u64 = 3_000;
+    let Some(age) = client.last_pong_age_ms().filter(|age| *age >= STALE_MS) else {
+        return;
+    };
+    let leg = client.active_leg_id();
+    let started = std::time::Instant::now();
+    // The RTT helper can return a cached sample on timeout. Only fresh control traffic
+    // proves the old connection survived a network switch.
+    let _ = client
+        .probe_steady_rtt_ms(std::time::Duration::from_millis(800))
+        .await;
+    let elapsed = started.elapsed().as_millis();
+    let stale = elapsed < 2_000
+        && !client.has_disruptive_live_workloads()
+        && state.clients.lock().ok().is_some_and(|mut map| {
+            if state.last_net_reset_nic_hash.load(std::sync::atomic::Ordering::SeqCst) != nic_hash
+                || !map.get(host).is_some_and(|cur| Arc::ptr_eq(cur, &client))
+                || !client.is_connected()
+                || client.active_leg_id() != leg
+                || client.last_pong_age_ms().is_none_or(|ms| ms < STALE_MS)
+            {
+                return false;
+            }
+            map.remove(host);
+            true
+        });
+    if stale {
+        client.disconnect();
+    }
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "reconnect.nic",
+        &format!("control_age_ms={age} probe_ms={elapsed} evicted={stale}"),
+    );
+}
+
+#[tauri::command]
+pub async fn saved_host_presence(
+    host_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<Option<bool>, String> {
+    Box::pin(saved_host_presence_inner(host_id, state)).await
+}
+
+async fn saved_host_presence_inner(
+    host_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<Option<bool>, String> {
+    kuku_remote_backend::ops::ensure_not_agent_only_mode(&state)?;
+    if state.is_lan_only_mode() || host_id == state.device_id || !is_host_device_id(&host_id) {
+        return Ok(None);
+    }
+    let Some(relay) = resolve_preferred_self_hosted_relay(&state, None) else {
+        return Ok(None);
+    };
+    let code = state.bookmarks.read().ok().and_then(|bookmarks| {
+        bookmarks.iter().find(|bm| bm.host_id == host_id).map(|bm| {
+            bm.peer_code.clone().unwrap_or_else(|| kuku_proto::derive_peer_code(&host_id))
+        })
+    });
+    let Some(code) = code else { return Ok(None) };
+    Ok(kuku_remote::cloud::self_hosted_peer_presence(&relay, &host_id, &code).await)
 }
 
 #[tauri::command]
@@ -2598,6 +2698,17 @@ pub async fn connect_remote_host(
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
     kuku_remote_backend::ops::ensure_not_agent_only_mode(&state)?;
+    if is_host_device_id(&addr) {
+        let is_auto = auto_reconnect.unwrap_or(!remember);
+        if is_auto && state.is_lan_only_mode() {
+            return Err("lan_only_mode".into());
+        }
+        return Box::pin(kuku_remote::with_auto_reconnect_connect(
+            is_auto,
+            connect_private_cloud_peer_id_inner(addr, security_pin, state, app),
+        ))
+        .await;
+    }
     let diag_addr = addr.trim().to_owned();
     kuku_proto::record_diag(
         kuku_proto::DiagLevel::Info,
@@ -2701,15 +2812,6 @@ async fn connect_remote_host_inner(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
-    if is_host_device_id(&addr) {
-        return Box::pin(connect_private_cloud_peer_id_inner(
-            addr,
-            security_pin,
-            state,
-            app,
-        ))
-        .await;
-    }
     let clean_addr = format_host_port(&addr, kuku_proto::DEFAULT_KRP_PORT);
     let is_auto = auto_reconnect.unwrap_or(!remember);
     let is_explicit_auto = auto_reconnect == Some(true);
@@ -15503,6 +15605,10 @@ mod ipc_stack_budget_tests {
                 ret_sz_7::<_, _, _, _, _, St, AppHandle, _>(try_silent_upgrade_connection),
             ),
             ("scan_lan_hosts", ret_sz_2::<_, St, _>(scan_lan_hosts)),
+            (
+                "saved_host_presence",
+                ret_sz_2::<_, St, _>(saved_host_presence),
+            ),
             (
                 "reset_remote_network_stack",
                 ret_sz_3::<_, _, St, _>(reset_remote_network_stack),

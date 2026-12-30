@@ -193,10 +193,13 @@ pub(crate) fn compute_win_mft_static_refinement_rate_override(
 }
 
 /// Resolves `CODECAPI_AVEncCommonQualityVsSpeed` (`0..=100`, where higher favors visual quality
-/// over speed). Intel Quick Sync maps `0..20` to TU7 (fastest / blurriest mode, especially on
-/// Haswell/Broadwell HD 4600+), so Intel QSV runs at balanced TU4 (`50` in `HighCompression` or
-/// on legacy Intel iGPUs; `45` on modern QSV under `AbundantNetwork`) while non-Intel HW MFTs
-/// keep low-latency defaults (`fb_df9c2f06`).
+/// over speed). Intel Quick Sync maps `0..20` to TU7 (fastest / blurriest mode):
+/// - Legacy Haswell/Broadwell Intel iGPUs (`is_legacy_intel_igpu`, e.g. HD 4600): capped at
+///   `25` (`AbundantNetwork`) / `30` (`HighCompression`) so the 1-credit Async MFT pipeline at
+///   1080p60 never stalls for 2.5s or trips `MEError` (`fb_df9c2f06`).
+/// - Modern Intel Gen9+/UHD/Iris/Arc QSV: runs at balanced TU4 (`45` in `AbundantNetwork`, `50`
+///   in `HighCompression`).
+/// - Non-Intel HW MFTs keep low-latency defaults (`0` / `20`).
 pub fn resolve_win_mft_quality_vs_speed(
     is_hw_mft: bool,
     is_intel_qsv: bool,
@@ -205,16 +208,16 @@ pub fn resolve_win_mft_quality_vs_speed(
     is_original_sw: bool,
     is_high_clarity_sw: bool,
 ) -> u32 {
-    if is_hw_mft && (is_intel_qsv || is_legacy_intel_igpu) {
+    if is_hw_mft && is_legacy_intel_igpu {
+        return match compression_effort {
+            VideoCompressionEffort::HighCompression => 30,
+            VideoCompressionEffort::AbundantNetwork => 25,
+        };
+    }
+    if is_hw_mft && is_intel_qsv {
         return match compression_effort {
             VideoCompressionEffort::HighCompression => 50,
-            VideoCompressionEffort::AbundantNetwork => {
-                if is_legacy_intel_igpu {
-                    50
-                } else {
-                    45
-                }
-            }
+            VideoCompressionEffort::AbundantNetwork => 45,
         };
     }
     match compression_effort {
@@ -237,6 +240,50 @@ pub fn resolve_win_mft_quality_vs_speed(
             }
         }
     }
+}
+
+/// Returns whether `apply_rate_and_qp_props` is permitted to mutate `CODECAPI_AVEncCommonQuality`
+/// or `CODECAPI_AVEncVideoMinQP`/`MaxQP` for the current step.
+///
+/// Legacy Haswell/Broadwell Intel QSV (`mfx_mft_h264ve_64.dll`, e.g. HD 4600) triggers an internal
+/// `MFXVideoENCODE_Reset()` -> `MEError` when `AVEncCommonQuality` or QP bounds are mutated
+/// mid-stream (such as on static-refinement toggles), so those properties are set at encoder
+/// initialization only (`already_initialized == false`) and kept steady mid-stream (`fb_df9c2f06`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn win_mft_allows_dynamic_quality_qp_update(
+    is_legacy_intel_igpu: bool,
+    already_initialized: bool,
+) -> bool {
+    !is_legacy_intel_igpu || !already_initialized
+}
+
+/// Packs the deduplication signature for `[video.encoder] windows MFT ready` diagnostic logging,
+/// including `bps` bucketed to 250 kbps and `fps` so subsequent sessions starting at a different
+/// bitrate or frame rate always emit a fresh readiness log (`fb_df9c2f06`).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_win_mft_ready_log_sig(
+    target_codec: kuku_proto::VideoFrameCodec,
+    used_2d_buffer: bool,
+    is_async_mft: bool,
+    is_sw_cpu_mft: bool,
+    chosen_prof: u32,
+    even_w: u32,
+    even_h: u32,
+    accepted_fps: u32,
+    eff_bps_clamped: u32,
+) -> u64 {
+    let bps_bucket_250k = (eff_bps_clamped / 250_000).min(0x0FFF);
+    (1u64 << 63)
+        | ((u64::from(target_codec as u8) & 0x7) << 60)
+        | (u64::from(used_2d_buffer) << 59)
+        | (u64::from(is_async_mft) << 58)
+        | (u64::from(is_sw_cpu_mft) << 57)
+        | (u64::from(chosen_prof & 0xFF) << 49)
+        | (u64::from(accepted_fps.min(511) & 0x1FF) << 40)
+        | (u64::from(bps_bucket_250k) << 28)
+        | (u64::from(even_h.min(0x3FFF)) << 14)
+        | u64::from(even_w.min(0x3FFF))
 }
 
 /// Staged fallback policy when negotiating Windows Media Foundation `IMFMediaType`:
@@ -5880,6 +5927,7 @@ mod win_mf {
             bps_clamped: u32,
             is_hw_mft: bool,
             is_intel_qsv: bool,
+            is_legacy_intel_igpu: bool,
             auto_bps_sw_floor: bool,
             target_codec: kuku_proto::VideoFrameCodec,
             explicit_qp: Option<(u32, u32)>,
@@ -5952,11 +6000,12 @@ mod win_mf {
                 } else if !is_hw_mft && raw_qmin <= 14 && bps_clamped > 25_000_000 {
                     normal_quality_pct = normal_quality_pct.max(if raw_qmin <= 10 { 88 } else { 82 });
                 }
+                let effective_static_refinement = is_static_refinement && !is_legacy_intel_igpu;
                 let step_rate = super::compute_win_mft_static_refinement_rate_override_for_vendor(
                     bps_clamped,
                     is_hw_mft,
                     is_intel_qsv,
-                    is_static_refinement,
+                    effective_static_refinement,
                     normal_max_bps,
                     normal_vbv_bytes,
                     normal_quality_pct,
@@ -5973,7 +6022,7 @@ mod win_mf {
                 }
                 if *prev_vbv_bytes == 0
                     || step_rate.vbv_bytes > *prev_vbv_bytes
-                    || (!is_static_refinement
+                    || (!effective_static_refinement
                         && (step_rate.vbv_bytes < *prev_vbv_bytes / 2
                             || (bps_clamped <= 3_000_000 && step_rate.vbv_bytes < *prev_vbv_bytes)))
                 {
@@ -5987,14 +6036,24 @@ mod win_mf {
                     is_hw_mft,
                     qp_min,
                     bps_clamped,
-                    is_static_refinement,
+                    effective_static_refinement,
                 );
-                if *prev_quality_pct != step_rate.quality_pct {
+                // Legacy Haswell/Broadwell Intel QSV (`mfx_mft_h264ve_64.dll`): set
+                // `AVEncCommonQuality` / `MinQP` / `MaxQP` at encoder initialization ONLY;
+                // mutating them mid-stream triggers `MFXVideoENCODE_Reset()` -> `MEError`.
+                if super::win_mft_allows_dynamic_quality_qp_update(
+                    is_legacy_intel_igpu,
+                    *prev_quality_pct != 0,
+                ) && *prev_quality_pct != step_rate.quality_pct
+                {
                     let v_qual = make_variant_u32(step_rate.quality_pct);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
                     *prev_quality_pct = step_rate.quality_pct;
                 }
-                if !matches!(
+                if super::win_mft_allows_dynamic_quality_qp_update(
+                    is_legacy_intel_igpu,
+                    *prev_qp != (0, 0),
+                ) && !matches!(
                     target_codec,
                     kuku_proto::VideoFrameCodec::Vp9 | kuku_proto::VideoFrameCodec::Av1
                 ) && *prev_qp != (qp_min, qp_max)
@@ -6129,6 +6188,7 @@ mod win_mf {
                     bps_clamped,
                     is_hw_mft,
                     is_intel_qsv,
+                    is_legacy_intel_igpu,
                     current_win_sw_auto_bps_floor(),
                     target_codec,
                     explicit_qp,
@@ -7325,14 +7385,17 @@ mod win_mf {
 
                 static LAST_LOGGED_WIN_ENC_SIG: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(0);
-                let enc_sig = (1u64 << 63)
-                    | (u64::from(target_codec as u8) << 52)
-                    | (u64::from(used_2d_buffer) << 50)
-                    | (u64::from(is_async_mft) << 49)
-                    | (u64::from(is_sw_cpu_mft) << 48)
-                    | (u64::from(chosen_prof & 0xFFFF) << 32)
-                    | (u64::from(even_h & 0xFFFF) << 16)
-                    | u64::from(even_w & 0xFFFF);
+                let enc_sig = super::compute_win_mft_ready_log_sig(
+                    target_codec,
+                    used_2d_buffer,
+                    is_async_mft,
+                    is_sw_cpu_mft,
+                    chosen_prof,
+                    even_w,
+                    even_h,
+                    accepted_fps,
+                    eff_bps_clamped,
+                );
                 if LAST_LOGGED_WIN_ENC_SIG.swap(enc_sig, std::sync::atomic::Ordering::Relaxed)
                     != enc_sig
                 {
@@ -8096,6 +8159,7 @@ mod win_mf {
                         clamped,
                         !self.is_sw_cpu_mft,
                         self.is_intel_qsv,
+                        self.is_legacy_intel_igpu,
                         self.auto_bps_sw_floor,
                         self.active_codec,
                         self.explicit_qp_bounds,
@@ -8184,6 +8248,15 @@ mod win_mf {
             }
             let static_refinement_changed = self.static_refinement_active != is_static_refinement;
             self.static_refinement_active = is_static_refinement;
+            if self.is_legacy_intel_igpu
+                && self.applied_mean_bps != 0
+                && self.applied_qp_bounds != (0, 0)
+            {
+                // Legacy Haswell/Broadwell Intel QSV (`mfx_mft_h264ve_64.dll`): never mutate
+                // `AVEncCommonQuality` / `MinQP` / `MaxQP` mid-stream on static-refinement toggles
+                // (`fb_df9c2f06`).
+                return;
+            }
             if !static_refinement_changed
                 && self.applied_qp_bounds == (qmin, qmax)
                 && self.applied_mean_bps != 0
@@ -8206,6 +8279,7 @@ mod win_mf {
                         self.bitrate_bps,
                         is_hw_mft,
                         self.is_intel_qsv,
+                        self.is_legacy_intel_igpu,
                         self.auto_bps_sw_floor,
                         self.active_codec,
                         self.explicit_qp_bounds,
@@ -9051,6 +9125,7 @@ mod win_mf {
                             self.bitrate_bps,
                             !self.is_sw_cpu_mft,
                             self.is_intel_qsv,
+                            self.is_legacy_intel_igpu,
                             self.auto_bps_sw_floor,
                             self.active_codec,
                             self.explicit_qp_bounds,
@@ -11733,8 +11808,9 @@ mod cross_platform_h264_tests {
 
     #[test]
     fn fb_df9c2f06_intel_qsv_static_refinement_qvs_aperture_and_single_pass_nv12() {
-        // 1. Intel QSV (especially Haswell HD 4600) must use balanced QualityVsSpeed (>= 45),
-        //    never TU7 `0`/`20`!
+        // 1. Legacy Haswell/Broadwell Intel iGPUs (HD 4600) cap QualityVsSpeed to 25 (Abundant) /
+        //    30 (HighCompression) so the 1-credit Async MFT never stalls at 1080p60 -> MEError,
+        //    while modern Intel Gen9+/UHD/Iris/Arc QSV keeps balanced TU4 (45..=50).
         let hd4600_hi = resolve_win_mft_quality_vs_speed(
             true,
             true,
@@ -11751,6 +11827,14 @@ mod cross_platform_h264_tests {
             false,
             false,
         );
+        let modern_qsv_hi = resolve_win_mft_quality_vs_speed(
+            true,
+            true,
+            false,
+            VideoCompressionEffort::HighCompression,
+            false,
+            false,
+        );
         let modern_qsv_abundant = resolve_win_mft_quality_vs_speed(
             true,
             true,
@@ -11759,15 +11843,76 @@ mod cross_platform_h264_tests {
             false,
             false,
         );
-        assert!(hd4600_hi >= 50, "HD 4600 QSV HighCompression must be >= 50, got {hd4600_hi}");
-        assert!(
-            hd4600_abundant >= 50,
-            "HD 4600 QSV AbundantNetwork must not drop to TU7 0/20, got {hd4600_abundant}"
+        assert_eq!(
+            hd4600_hi, 30,
+            "HD 4600 legacy Intel QSV HighCompression must be capped at 30, got {hd4600_hi}"
         );
-        assert!(
-            modern_qsv_abundant >= 45,
-            "modern Intel QSV AbundantNetwork must stay >= 45, got {modern_qsv_abundant}"
+        assert_eq!(
+            hd4600_abundant, 25,
+            "HD 4600 legacy Intel QSV AbundantNetwork must be capped at 25, got {hd4600_abundant}"
         );
+        assert_eq!(
+            modern_qsv_hi, 50,
+            "modern Intel QSV HighCompression must stay 50, got {modern_qsv_hi}"
+        );
+        assert_eq!(
+            modern_qsv_abundant, 45,
+            "modern Intel QSV AbundantNetwork must stay 45, got {modern_qsv_abundant}"
+        );
+        // Legacy Haswell/Broadwell QSV allows Quality/MinQP/MaxQP ONLY at init, never mid-stream;
+        // modern Intel QSV / NVENC / AMF continue to allow dynamic updates mid-stream.
+        assert!(win_mft_allows_dynamic_quality_qp_update(true, false));
+        assert!(!win_mft_allows_dynamic_quality_qp_update(true, true));
+        assert!(win_mft_allows_dynamic_quality_qp_update(false, false));
+        assert!(win_mft_allows_dynamic_quality_qp_update(false, true));
+        // Ready-log signature distinguishes bitrate (250 kbps buckets) and FPS across sessions.
+        let sig_a = compute_win_mft_ready_log_sig(
+            kuku_proto::VideoFrameCodec::H264AnnexB,
+            true,
+            true,
+            false,
+            100,
+            1920,
+            1024,
+            60,
+            4_750_000,
+        );
+        let sig_b_diff_bps = compute_win_mft_ready_log_sig(
+            kuku_proto::VideoFrameCodec::H264AnnexB,
+            true,
+            true,
+            false,
+            100,
+            1920,
+            1024,
+            60,
+            5_500_000,
+        );
+        let sig_c_diff_fps = compute_win_mft_ready_log_sig(
+            kuku_proto::VideoFrameCodec::H264AnnexB,
+            true,
+            true,
+            false,
+            100,
+            1920,
+            1024,
+            30,
+            4_750_000,
+        );
+        let sig_d_same_bucket = compute_win_mft_ready_log_sig(
+            kuku_proto::VideoFrameCodec::H264AnnexB,
+            true,
+            true,
+            false,
+            100,
+            1920,
+            1024,
+            60,
+            4_800_000,
+        );
+        assert_ne!(sig_a, sig_b_diff_bps);
+        assert_ne!(sig_a, sig_c_diff_fps);
+        assert_eq!(sig_a, sig_d_same_bucket);
         assert_eq!(
             resolve_win_mft_quality_vs_speed(
                 true,

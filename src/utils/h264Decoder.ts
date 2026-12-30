@@ -2678,7 +2678,8 @@ export class HardwareH264StreamDecoder {
   private lastStructuralHevcSps: Uint8Array | null = null;
   private lastHevcPps: Uint8Array | null = null;
   private useAnnexBFallback = false;
-  private bypassSpsVuiRewrite = isLegacyIosWebKitUa();
+  private legacyIosWebKit = isLegacyIosWebKitUa();
+  private bypassSpsVuiRewrite = this.legacyIosWebKit;
   private recentH264ErrorTimestamps: number[] = [];
   private waitingForKey = true;
   private lastFedSeq = 0;
@@ -2882,6 +2883,9 @@ export class HardwareH264StreamDecoder {
       this.av1FallbackCodec = null;
       this.vp9FallbackCodec = null;
     }
+    // Preserve `this.recentH264ErrorTimestamps`, `this.useAnnexBFallback`, and
+    // `this.bypassSpsVuiRewrite` across manual HW/SW toggles so iOS < 17 /
+    // VideoToolbox escalation history is never erased (#127).
     this.errorCount = 0;
     this.consecutiveSilentStalls = 0;
     this.swFallbackPixels = 0;
@@ -3199,7 +3203,8 @@ export class HardwareH264StreamDecoder {
     // reset `this.errorCount` (seen on iOS 16.4.1 WebKit VideoToolbox with rewritten High-Profile
     // SPS VUI bytes, #127 / fb_7b04c0e6):
     // 1) Bypass SPS VUI mutation so VideoToolbox receives the encoder's exact native SPS/PPS.
-    // 2) If errors still recur (>= 4 in 60s), switch to Annex-B mode + `no-preference`.
+    // 2) When `bypassSpsVuiRewrite` is already active (e.g., iOS < 17 at boot), escalate to
+    //    Annex-B + `no-preference` by the 2nd error in 60s instead of waiting for 4 errors.
     if (windowedErrors >= 2 && !this.bypassSpsVuiRewrite) {
       this.bypassSpsVuiRewrite = true;
       this.cachedAvcC = null;
@@ -3209,7 +3214,10 @@ export class HardwareH264StreamDecoder {
         "video.decoder",
         `H264 bypassing SPS VUI rewrite after ${windowedErrors} errors in 60s (${w}x${h})`
       );
-    } else if (windowedErrors >= 4 && !this.useAnnexBFallback) {
+    } else if (
+      !this.useAnnexBFallback &&
+      ((this.bypassSpsVuiRewrite && windowedErrors >= 2) || windowedErrors >= 4)
+    ) {
       this.useAnnexBFallback = true;
       this.cachedAvcC = null;
       this.hardwareAcceleration = "no-preference";
@@ -3546,8 +3554,8 @@ export class HardwareH264StreamDecoder {
               hardwareAcceleration: accel,
               optimizeForLatency: !(
                 codecKind === "h264" &&
-                this.bypassSpsVuiRewrite &&
-                this.recentH264ErrorTimestamps.length >= 3
+                (this.legacyIosWebKit ||
+                  (this.bypassSpsVuiRewrite && this.recentH264ErrorTimestamps.length >= 1))
               ),
             };
             if (description) {
@@ -3733,8 +3741,8 @@ export class HardwareH264StreamDecoder {
               codedHeight: h,
               hardwareAcceleration: accel,
               optimizeForLatency: !(
-                this.bypassSpsVuiRewrite &&
-                this.recentH264ErrorTimestamps.length >= 3
+                this.legacyIosWebKit ||
+                (this.bypassSpsVuiRewrite && this.recentH264ErrorTimestamps.length >= 1)
               ),
             };
             if (description) {

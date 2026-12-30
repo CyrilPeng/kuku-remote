@@ -21,8 +21,9 @@ use std::time::{Duration, Instant};
 
 use kuku_proto::VideoFrameCodec;
 use kuku_proto::wire::{
-    OP_INPUT_HID_KEY, OP_INPUT_POINTER_MOUSE, OP_INPUT_WHEEL_SCROLL, OP_TUNNEL_DATA,
-    OP_VIDEO_FRAME,
+    EXT_ID_KEEPALIVE_PING_V1, EXT_ID_KEEPALIVE_PONG_V1, KeepalivePingFrame, KeepalivePongFrame,
+    KrpBinaryExtPacket, OP_INPUT_HID_KEY, OP_INPUT_POINTER_MOUSE, OP_INPUT_WHEEL_SCROLL,
+    OP_TUNNEL_DATA, OP_VIDEO_FRAME,
 };
 use kuku_remote::h264_vt::{
     H264SpsCropPatchOutcome, VideoCompressionEffort, WinMftMediaTypeFallbackStage,
@@ -34,9 +35,24 @@ use kuku_remote::h264_vt::{
 use kuku_remote::p2p::scheduler::{
     FramePriorityClass, FrameScheduler, classify_binary_frame,
 };
+use kuku_remote::client::{
+    can_activate_udp_on_packet_with_takeover, compute_cloned_stream_fps_for_upgrade,
+    heartbeat_timeouts_ms, is_macos_host_platform, pre_first_frame_stall_tick_limit,
+    should_count_inflight_udp_orphan_pkt, should_demote_udp_on_post_activation_drought_for_link,
+    should_ws_pong_write_live_rtt, silent_upgrade_initial_frame_pli_interval_ms,
+};
 use kuku_remote::server::{
-    calc_h264_qp_bounds, calc_q_values, compute_overlay_slow_start_pacing,
-    downscale_rgba_if_needed,
+    SessionCursorCaptureAggregator, calc_h264_qp_bounds, calc_q_values,
+    compute_codec_scaled_bitrate_bps, compute_host_inband_wan_leg_switch_sync_params,
+    compute_overlay_cold_start_initial_bitrates, compute_overlay_slow_start_pacing,
+    compute_sw_enc_caps_for_link_with_samples, downscale_rgba_if_needed,
+};
+use kuku_remote::vault::{
+    SavedHostBookmark, SavedHostEndpoint, SavedHostEndpointScope,
+    prune_legacy_udp_bookmark_endpoints,
+};
+use kuku_remote::ws::{
+    SavedEndpointProbeBackoffTracker, compute_saved_endpoint_probe_backoff,
 };
 use kuku_remote::udp_fast::{
     KrpUdpCipher, LEGACY_MAX_VIDEO_FRAGS_PER_FRAME, MAX_UDP_VIDEO_CHUNK,
@@ -388,10 +404,28 @@ fn fb_df9c2f06_intel_qsv_quality_vs_speed_and_static_refinement_unlock_maxqp_42(
         false,
         false,
     );
-    assert!(qvs_hd4600_hi >= 50, "expected >= 50 for HD 4600 HighCompression, got {qvs_hd4600_hi}");
+    let qvs_modern_hi = resolve_win_mft_quality_vs_speed(
+        true,
+        true,
+        false,
+        VideoCompressionEffort::HighCompression,
+        false,
+        false,
+    );
+    // Round 14 (fb_df9c2f06 v0.1.9.057): Haswell HD 4600 cannot sustain TU4 (50) at 1920x1024@60fps
+    // without hitting 2.5s UDP stalls + MEError 30s cooldown -> CPU 58fps fallback; cap legacy Intel
+    // to 25 (Abundant) / 30 (HighCompression) while modern Gen9+ QSV stays >= 45 / >= 50.
     assert!(
-        qvs_hd4600_abundant >= 50,
-        "expected >= 50 for HD 4600 AbundantNetwork, got {qvs_hd4600_abundant}"
+        (25..=30).contains(&qvs_hd4600_hi),
+        "expected legacy HD 4600 HighCompression QvS in 25..=30, got {qvs_hd4600_hi}"
+    );
+    assert!(
+        (20..=30).contains(&qvs_hd4600_abundant) && qvs_hd4600_abundant <= qvs_hd4600_hi,
+        "expected legacy HD 4600 AbundantNetwork QvS in 20..=30 (<= hi), got {qvs_hd4600_abundant}"
+    );
+    assert!(
+        qvs_modern_hi >= 50,
+        "expected >= 50 for modern QSV HighCompression, got {qvs_modern_hi}"
     );
     assert!(
         qvs_modern_abundant >= 45,
@@ -893,4 +927,432 @@ fn bug_cr_04_probe_exit_classifier_frame0_reconfig_guard_and_zc_fatal_detection(
     assert!(is_nvenc_session_fatal_error(
         "nvEncEncodePicture(DIRECTX H264AnnexB) failed: NV_ENC_ERR_GENERIC (20)"
     ));
+}
+
+#[test]
+fn fb_eb94befc_rc2a_silent_upgrade_pli_interval_and_wan_fps_cap() {
+    // LAN / low-RTT must never drop below 650ms (no 300ms PLI storm).
+    assert_eq!(silent_upgrade_initial_frame_pli_interval_ms(0, false), 650);
+    assert_eq!(silent_upgrade_initial_frame_pli_interval_ms(12, false), 650);
+    assert_eq!(silent_upgrade_initial_frame_pli_interval_ms(24, false), 650);
+    // High-RTT LAN or any WAN scales 8*RTT clamped to 850..1400ms.
+    assert_eq!(silent_upgrade_initial_frame_pli_interval_ms(25, false), 850);
+    assert_eq!(silent_upgrade_initial_frame_pli_interval_ms(0, true), 850);
+    assert_eq!(silent_upgrade_initial_frame_pli_interval_ms(60, true), 850);
+    assert_eq!(silent_upgrade_initial_frame_pli_interval_ms(120, true), 960);
+    assert_eq!(silent_upgrade_initial_frame_pli_interval_ms(150, true), 1_200);
+    assert_eq!(silent_upgrade_initial_frame_pli_interval_ms(250, true), 1_400);
+
+    for rtt in [0u32, 5, 20, 45, 90, 140, 300] {
+        for is_wan in [false, true] {
+            let interval = silent_upgrade_initial_frame_pli_interval_ms(rtt, is_wan);
+            assert!(
+                interval >= 650,
+                "fb_eb94befc regression: PLI interval {interval}ms < 650ms for rtt={rtt} is_wan={is_wan}"
+            );
+        }
+    }
+
+    // Cloned stream FPS on silent upgrade off official relay:
+    // - LAN lifts freely to >= 144fps when allowed;
+    // - WAN stays gently capped <= 60fps before Frame-0 completes!
+    assert_eq!(compute_cloned_stream_fps_for_upgrade(60, true, true, true), 144);
+    assert_eq!(compute_cloned_stream_fps_for_upgrade(60, true, false, true), 60);
+    assert_eq!(compute_cloned_stream_fps_for_upgrade(60, true, true, false), 60);
+    assert_eq!(compute_cloned_stream_fps_for_upgrade(120, true, true, false), 60);
+    assert_eq!(compute_cloned_stream_fps_for_upgrade(30, true, true, false), 30);
+    assert_eq!(compute_cloned_stream_fps_for_upgrade(120, false, true, false), 120);
+}
+
+#[test]
+fn fb_eb94befc_rc2b_host_inband_wan_leg_switch_arms_slow_start_before_frame0_idr() {
+    // Switching onto a WAN P2P UDP leg without data-saver arms slow-start and caps initial
+    // bitrate/FPS so Frame 0 does not blast uncapped 2K bitrate before QoS converges.
+    let (armed_udp, paced_fps_udp, bps_udp) =
+        compute_host_inband_wan_leg_switch_sync_params(144, true, false, false, true);
+    assert!(armed_udp, "WAN P2P leg switch must arm slow-start");
+    assert!(
+        paced_fps_udp <= 60,
+        "WAN P2P slow-start must pace initial FPS <= 60, got {paced_fps_udp}"
+    );
+    assert!(
+        bps_udp <= 8_000_000,
+        "WAN P2P slow-start must cap initial bitrate <= 8 Mbps, got {bps_udp}"
+    );
+
+    // Data-saver mode stays active and does not trigger non-saver slow-start override.
+    let (armed_saver, _fps_saver, bps_saver) =
+        compute_host_inband_wan_leg_switch_sync_params(144, true, true, false, true);
+    assert!(!armed_saver);
+    assert!(bps_saver > 0);
+
+    // Source invariant: SwitchLeg MUST call sync_qos_to_stream_hub_and_backend AFTER
+    // arm_wan_p2p_or_overlay_slow_start and BEFORE qos.force_keyframe = true.
+    let server_rs = include_str!("../src/server.rs");
+    let sw_pos = server_rs
+        .find("ServerCtrlOutbound::SwitchLeg(Box::new(")
+        .expect("SwitchLeg send site");
+    let sw_window = &server_rs[sw_pos..(sw_pos + 3200).min(server_rs.len())];
+    let arm_pos = sw_window
+        .find("arm_wan_p2p_or_overlay_slow_start(")
+        .expect("arm_wan_p2p_or_overlay_slow_start in SwitchLeg");
+    let sync_pos = sw_window
+        .find("sync_qos_to_stream_hub_and_backend(")
+        .expect("sync_qos_to_stream_hub_and_backend in SwitchLeg");
+    let kf_pos = sw_window
+        .find("qos.force_keyframe = true;")
+        .expect("qos.force_keyframe = true in SwitchLeg");
+    assert!(
+        arm_pos < sync_pos && sync_pos < kf_pos,
+        "fb_eb94befc regression: SwitchLeg must sync QoS to StreamHub AFTER arming slow-start and BEFORE force_keyframe"
+    );
+}
+
+#[test]
+fn fb_eb94befc_rc3_background_probe_backoff_progression_and_reset_and_vault_prune() {
+    assert_eq!(compute_saved_endpoint_probe_backoff(0), Duration::ZERO);
+    assert_eq!(compute_saved_endpoint_probe_backoff(1), Duration::from_secs(30));
+    assert_eq!(compute_saved_endpoint_probe_backoff(2), Duration::from_secs(120));
+    assert_eq!(compute_saved_endpoint_probe_backoff(3), Duration::from_secs(300));
+    assert_eq!(compute_saved_endpoint_probe_backoff(4), Duration::from_secs(900));
+    assert_eq!(compute_saved_endpoint_probe_backoff(10), Duration::from_secs(900));
+
+    let mut tracker = SavedEndpointProbeBackoffTracker::new();
+    let t0 = Instant::now();
+    let ep = "203.0.113.42:44968";
+    assert!(tracker.should_probe(1, "host_mac", ep, t0));
+
+    // Failure 1 -> 30s cooldown
+    assert_eq!(
+        tracker.record_failure(1, "host_mac", ep, t0),
+        Duration::from_secs(30)
+    );
+    assert!(!tracker.should_probe(1, "host_mac", ep, t0 + Duration::from_secs(29)));
+    assert!(tracker.should_probe(1, "host_mac", ep, t0 + Duration::from_secs(30)));
+
+    // Failure 2 -> 120s cooldown
+    let t1 = t0 + Duration::from_secs(30);
+    assert_eq!(
+        tracker.record_failure(1, "host_mac", ep, t1),
+        Duration::from_secs(120)
+    );
+    assert!(!tracker.should_probe(1, "host_mac", ep, t1 + Duration::from_secs(119)));
+    assert!(tracker.should_probe(1, "host_mac", ep, t1 + Duration::from_secs(120)));
+
+    // Failure 3 -> 300s, Failure 4 -> 900s
+    let t2 = t1 + Duration::from_secs(120);
+    assert_eq!(
+        tracker.record_failure(1, "host_mac", ep, t2),
+        Duration::from_secs(300)
+    );
+    let t3 = t2 + Duration::from_secs(300);
+    assert_eq!(
+        tracker.record_failure(1, "host_mac", ep, t3),
+        Duration::from_secs(900)
+    );
+    assert!(!tracker.should_probe(1, "host_mac", ep, t3 + Duration::from_secs(899)));
+
+    // Manual connect / bookmark update resets backoff for that host immediately.
+    tracker.clear_host("host_mac");
+    assert!(tracker.should_probe(1, "host_mac", ep, t3 + Duration::from_secs(1)));
+
+    // Network epoch change automatically clears all backoff entries.
+    tracker.record_failure(1, "host_mac", ep, t3);
+    assert!(!tracker.should_probe(1, "host_mac", ep, t3 + Duration::from_secs(5)));
+    assert!(tracker.should_probe(2, "host_mac", ep, t3 + Duration::from_secs(5)));
+
+    // Success clears backoff for that endpoint immediately.
+    tracker.record_failure(2, "host_mac", ep, t3);
+    assert!(!tracker.should_probe(2, "host_mac", ep, t3 + Duration::from_secs(5)));
+    tracker.record_success(2, "host_mac", ep);
+    assert!(tracker.should_probe(2, "host_mac", ep, t3 + Duration::from_secs(5)));
+
+    // Vault legacy UDP pruning: strips S06-violating udp:// public/ephemeral entries while
+    // preserving user-configured bare TCP port-forwards & standard LAN endpoints.
+    let mut bm = SavedHostBookmark {
+        host_id: "host_mac".into(),
+        host_name: "Mac Studio".into(),
+        addr: "udp://203.0.113.42:59664".into(),
+        endpoints: vec![
+            SavedHostEndpoint {
+                addr: "udp://203.0.113.42:59664".into(),
+                scope: SavedHostEndpointScope::Custom,
+                last_ok_ms: 0,
+            },
+            SavedHostEndpoint {
+                addr: "udp://192.168.1.10:59664".into(),
+                scope: SavedHostEndpointScope::LocalLan,
+                last_ok_ms: 0,
+            },
+            SavedHostEndpoint {
+                addr: "203.0.113.42:44968".into(),
+                scope: SavedHostEndpointScope::Custom,
+                last_ok_ms: 100,
+            },
+            SavedHostEndpoint {
+                addr: "192.168.1.10:17582".into(),
+                scope: SavedHostEndpointScope::LocalLan,
+                last_ok_ms: 200,
+            },
+        ],
+        ..Default::default()
+    };
+    assert!(prune_legacy_udp_bookmark_endpoints(&mut bm));
+    assert_eq!(bm.addr, "203.0.113.42:44968");
+    let kept: Vec<&str> = bm.endpoints.iter().map(|e| e.addr.as_str()).collect();
+    assert_eq!(kept, vec!["203.0.113.42:44968", "192.168.1.10:17582"]);
+    // Idempotent on second call.
+    assert!(!prune_legacy_udp_bookmark_endpoints(&mut bm));
+}
+
+#[test]
+fn fb_eb94befc_rc4_macos_cold_start_pre_first_frame_stall_tick_limit() {
+    assert!(is_macos_host_platform("macos"));
+    assert!(is_macos_host_platform("macOS 15.4"));
+    assert!(is_macos_host_platform("darwin-arm64"));
+    assert!(!is_macos_host_platform("windows"));
+    assert!(!is_macos_host_platform("linux"));
+    assert!(!is_macos_host_platform("android"));
+
+    // Cold direct-P2P macOS host gets 18 ticks (~5.94s) to allow CGVirtualDisplay +
+    // ScreenCaptureKit + 4K HEVC Frame 0 startup without false UDP blackhole demotion.
+    assert_eq!(pre_first_frame_stall_tick_limit(false, 0, 0, 0, true), 18);
+    // Non-macOS cold direct-P2P stays snappy at 10 ticks (~3.3s).
+    assert_eq!(pre_first_frame_stall_tick_limit(false, 0, 0, 0, false), 10);
+    // Relay stays at 9 ticks (~2.97s).
+    assert_eq!(pre_first_frame_stall_tick_limit(true, 0, 0, 0, true), 9);
+    assert_eq!(pre_first_frame_stall_tick_limit(true, 0, 0, 0, false), 9);
+    // Warm / retry rounds or once any UDP fragment / TCP frame arrived stay snappy at 5 ticks.
+    assert_eq!(pre_first_frame_stall_tick_limit(false, 1, 0, 0, true), 5);
+    assert_eq!(pre_first_frame_stall_tick_limit(false, 0, 120, 0, true), 5);
+    assert_eq!(pre_first_frame_stall_tick_limit(false, 0, 0, 1, true), 5);
+}
+
+#[test]
+fn issue_132_e2ee_keepalive_ping_pong_and_relay_heartbeat_timeouts() {
+    // 1. E2EE KeepalivePingFrame / KeepalivePongFrame roundtrip via OP_EXT_ENVELOPE with
+    //    `must_understand == false` so older hosts (`<= 0.1.9.057`) safely ignore it.
+    let ping = KeepalivePingFrame {
+        sent_mono_ms: 42_123_456,
+    };
+    let ping_wire = ping.encode_ext_packet();
+    let ping_ext = KrpBinaryExtPacket::decode(&ping_wire).expect("decode ping ext");
+    assert_eq!(ping_ext.ext_id, EXT_ID_KEEPALIVE_PING_V1);
+    assert!(!ping_ext.must_understand());
+    assert_eq!(
+        KeepalivePingFrame::decode_payload(&ping_ext.payload).expect("decode ping"),
+        ping
+    );
+
+    let pong = KeepalivePongFrame {
+        sent_mono_ms: ping.sent_mono_ms,
+    };
+    let pong_wire = pong.encode_ext_packet();
+    let pong_ext = KrpBinaryExtPacket::decode(&pong_wire).expect("decode pong ext");
+    assert_eq!(pong_ext.ext_id, EXT_ID_KEEPALIVE_PONG_V1);
+    assert!(!pong_ext.must_understand());
+    assert_eq!(
+        KeepalivePongFrame::decode_payload(&pong_ext.payload).expect("decode pong"),
+        pong
+    );
+
+    // 2. Cross-border TCP relay heartbeat timeouts are relaxed to >= (18s, 22s) while Direct P2P
+    //    keeps snappy (9.5s, 12s).
+    assert_eq!(heartbeat_timeouts_ms(false), (9_500, 12_000));
+    let (relay_idle_ms, relay_active_ms) = heartbeat_timeouts_ms(true);
+    assert!(
+        relay_idle_ms >= 18_000 && relay_active_ms >= 22_000,
+        "relay heartbeat timeouts must be >= (18_000, 22_000), got ({relay_idle_ms}, {relay_active_ms})"
+    );
+
+    // 3. E2EE relay RTT takes strict precedence over local single-hop WsFrame::Pong once active,
+    //    while falling back seamlessly to WsFrame::Pong for older hosts (`e2e_relay_rtt_active == false`)
+    //    and Direct P2P (`via_relay == false`).
+    assert!(!should_ws_pong_write_live_rtt(true, true, true));
+    assert!(should_ws_pong_write_live_rtt(true, true, false));
+    assert!(should_ws_pong_write_live_rtt(true, false, true));
+    assert!(should_ws_pong_write_live_rtt(true, false, false));
+    assert!(!should_ws_pong_write_live_rtt(false, true, false));
+}
+
+#[test]
+fn fb_7b04c0e6_probe_ack_never_reactivates_after_tcp_takeover_and_clean_lan_static_no_drought() {
+    // 1. After reliable TCP video takes over (`last_tcp_takeover_ms >= last_v_ms`), a bare
+    //    `UDP_PKT_PROBE_ACK` (`is_udp_video_pkt == false`) must NEVER re-activate `udp_active`
+    //    even after 20s of static desktop idle (when `is_reliable_stream_video_active == false`).
+    assert!(!can_activate_udp_on_packet_with_takeover(
+        false,
+        25_000,
+        0,
+        500,
+        1_000,
+        4_050,
+        4_050,
+        1,
+    ));
+    assert!(!can_activate_udp_on_packet_with_takeover(
+        false,
+        25_000,
+        0,
+        500,
+        1_000,
+        4_050,
+        0,
+        1,
+    ));
+    // A real complete UDP video frame (`is_udp_video_pkt == true`) DOES re-activate UDP once
+    // cooldown has cleared.
+    assert!(can_activate_udp_on_packet_with_takeover(
+        true,
+        25_000,
+        0,
+        500,
+        1_000,
+        4_050,
+        4_050,
+        1,
+    ));
+
+    // 2. On a clean zero-loss direct LAN (`!via_relay`, `first_orphan_frag_ms == 0`,
+    //    `last_frag_ms <= last_v_ms`, `udp_loss_events == 0`), tapping a static desktop area
+    //    (`last_input_ms > last_v_ms`, `last_keyframe_req_ms == 0`) must NOT trigger false
+    //    `active_silence` UDP->TCP demotion!
+    assert!(!should_demote_udp_on_post_activation_drought_for_link(
+        6_000,
+        500,
+        500,
+        1_000,
+        1_000,
+        0,
+        3_500, // user tapped static desktop
+        0,     // no keyframe/PLI requested
+        3_500,
+        0,
+        0,
+        false, // direct LAN
+        0,     // zero UDP loss
+    ));
+    // Explicit unanswered keyframe/PLI request on direct LAN DOES demote after >= 1.5s.
+    assert!(should_demote_udp_on_post_activation_drought_for_link(
+        6_000,
+        500,
+        500,
+        1_000,
+        1_000,
+        0,
+        3_500,
+        3_500, // explicit PLI went unanswered for 2.5s
+        3_500,
+        0,
+        0,
+        false,
+        0,
+    ));
+    // Sustained orphan fragment drought on direct LAN still demotes immediately.
+    assert!(should_demote_udp_on_post_activation_drought_for_link(
+        3_500,
+        500,
+        500,
+        1_000,
+        2_500,
+        1_500,
+        0,
+        0,
+        0,
+        0,
+        0,
+        false,
+        0,
+    ));
+
+    // 3. Normal initial fragments of a new frame after >= 500ms of desktop idle must NOT inflate
+    //    `udp_orphan_pkts_count`; only genuine loss/NACK/multi-inflight or >= 500ms stalled
+    //    fragments increment it.
+    assert!(!should_count_inflight_udp_orphan_pkt(
+        false, false, 1, 10_005, 10_000, 1_000,
+    ));
+    assert!(should_count_inflight_udp_orphan_pkt(
+        true, false, 1, 10_005, 10_000, 1_000,
+    ));
+    assert!(should_count_inflight_udp_orphan_pkt(
+        false, true, 1, 10_005, 10_000, 1_000,
+    ));
+    assert!(should_count_inflight_udp_orphan_pkt(
+        false, false, 2, 10_005, 10_000, 1_000,
+    ));
+    assert!(should_count_inflight_udp_orphan_pkt(
+        false, false, 1, 10_500, 10_000, 1_000,
+    ));
+}
+
+#[test]
+fn fb_df9c2f06_mid_session_sw_fallback_caps_fps_30_and_h264_only_host_unscales_hevc_budget() {
+    // 1. Mid-session HW->SW fallback (`ewma_sw_encode_ms == 0.0` or `< 10` measured frames)
+    //    must clamp initial `sw_fps_cap <= 30` even when `raw_target_bps < 8 Mbps` (e.g.
+    //    EasyTier / WAN overlay or explicit override), never letting Frame 0 attempt 58-60fps.
+    let (fps_cold_overlay, _) = compute_sw_enc_caps_for_link_with_samples(
+        false, true, 1080, 0.0, 0, false, false, 4_500_000,
+    );
+    assert!(
+        fps_cold_overlay <= 30,
+        "mid-session SW fallback on 4.5 Mbps overlay must start <= 30fps, got {fps_cold_overlay}"
+    );
+    let (fps_cold_explicit, _) = compute_sw_enc_caps_for_link_with_samples(
+        true, false, 1080, 0.0, 0, false, false, 4_500_000,
+    );
+    assert!(
+        fps_cold_explicit <= 30,
+        "mid-session SW fallback with explicit override must also start <= 30fps before 10 samples, got {fps_cold_explicit}"
+    );
+
+    // 2. Cold-start EasyTier overlay (`1920x1020`, `is_overlay_peer = true`, before first ACK)
+    //    must keep H.264 >= 4.0 Mbps (strictly above the <= 3 Mbps ultra-narrowband VBV clamp).
+    let (ov_h264_bps, ov_hevc_bps) = compute_overlay_cold_start_initial_bitrates(1920, 1020, false);
+    assert!(
+        ov_h264_bps >= 4_000_000,
+        "overlay cold-start 1920x1020 H.264 must stay >= 4.0 Mbps, got {ov_h264_bps}"
+    );
+    // And when controller accepts HEVC (so `VideoQosController` passes an HEVC-scaled budget
+    // into `SharedStreamHub`) while the Host GPU only encodes H.264 (e.g. legacy Intel QSV),
+    // `compute_codec_scaled_bitrate_bps(..., H264AnnexB, ..., already_hevc_scaled = true)` must
+    // un-scale back above 3.0 Mbps instead of leaving Intel QSV at 2.15–2.25 Mbps!
+    let qsv_h264_bps = compute_codec_scaled_bitrate_bps(
+        ov_hevc_bps,
+        VideoFrameCodec::H264AnnexB,
+        1920 * 1020,
+        60,
+        false,
+        false,
+        true,
+    );
+    assert!(
+        qsv_h264_bps >= 4_000_000,
+        "H.264-only Intel QSV host must un-scale HEVC budget ({ov_hevc_bps}) back to >= 4.0 Mbps H.264, got {qsv_h264_bps}"
+    );
+}
+
+#[test]
+fn issue_131_multi_session_cursor_capture_or_aggregation() {
+    let agg = SessionCursorCaptureAggregator::default();
+    assert!(!agg.is_enabled());
+
+    // Viewer A (View-Only mode) enables cursor capture.
+    assert!(agg.set_session("viewer-a", true));
+    assert!(agg.is_enabled());
+
+    // Viewer B (Normal absolute control mode) sends capture_cursor=false -> Viewer A keeps cursor!
+    assert!(agg.set_session("viewer-b", false));
+    assert!(agg.is_enabled());
+
+    // Viewer B disconnects -> Viewer A STILL keeps cursor!
+    let (removed_b, still_on_after_b) = agg.remove_session("viewer-b");
+    assert!(!removed_b);
+    assert!(still_on_after_b);
+    assert!(agg.is_enabled());
+
+    // Viewer A disconnects -> cursor capture turns off cleanly!
+    let (removed_a, still_on_after_a) = agg.remove_session("viewer-a");
+    assert!(removed_a);
+    assert!(!still_on_after_a);
+    assert!(!agg.is_enabled());
 }

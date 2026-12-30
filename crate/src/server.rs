@@ -1849,12 +1849,17 @@ impl Drop for ActiveControllerDisconnectGuard {
         } else {
             false
         };
+        let (removed_cursor_req, cursor_still_enabled) =
+            self.hub.remove_session_cursor_capture(&self.session_id);
         // S26: Offload potentially blocking backend disconnect hooks (e.g. macOS SCStream / virtual
         // display teardown, PTY cleanup, cursor/mic reset) off the 4-worker `kuku-krp-session`
         // Tokio runtime so rapid disconnect/reconnect bursts never starve other sessions.
         let cleanup = move || {
             if let Some(mgr) = backend.pty_manager() {
                 mgr.on_connection_disconnected(&session_id);
+            }
+            if removed_cursor_req || hub_became_empty {
+                backend.set_cursor_capture("all", cursor_still_enabled);
             }
             if active {
                 backend.on_controller_disconnected(&session_id);
@@ -3853,6 +3858,11 @@ fn handle_inband_migration_ice_v2_rpc(
         && (net_prof.enable_krp_udp_lan || net_prof.enable_krp_udp_wan);
     let snap = crate::p2p::env::NetworkEnvManager::global().current_snapshot();
 
+    let (host_nat_behavior, host_nat_stride) = direct_mux
+        .as_ref()
+        .map(|m| m.cached_nat_behavior())
+        .unwrap_or_else(crate::udp_fast::active_host_nat_behavior);
+
     let same_phys_lan = offer
         .ice
         .as_ref()
@@ -3875,8 +3885,8 @@ fn handle_inband_migration_ice_v2_rpc(
             let local_ice = crate::p2p::candidate::build_ice_envelope_v2(
                 &snap,
                 peer_ice.punch_token,
-                crate::preflight::NatBehaviorKind::Unknown,
-                0,
+                host_nat_behavior,
+                host_nat_stride,
                 crate::preflight::HairpinSupport::Unknown,
                 &local_cands,
             );
@@ -3939,8 +3949,8 @@ fn handle_inband_migration_ice_v2_rpc(
     let host_ice = crate::p2p::candidate::build_ice_envelope_v2(
         &snap,
         punch_token,
-        crate::preflight::NatBehaviorKind::Unknown,
-        0,
+        host_nat_behavior,
+        host_nat_stride,
         crate::preflight::HairpinSupport::Unknown,
         &cands,
     );
@@ -4900,9 +4910,11 @@ pub(crate) fn compute_low_rtt_direct_clarity_floor_bps(
 /// - When `!abundant_network`, preserves available bandwidth below `perceptual_cap` (zero
 ///   self-starvation on tight links) while strictly capping excess traffic at `perceptual_cap`.
 /// - When `abundant_network`, applies incremental codec scaling capped at the relaxed `2.6x` ceiling.
-/// - `already_hevc_scaled` prevents double-discounting `AV1`/`VP9` on top of an already HEVC-scaled `raw_bps`.
+/// - `already_hevc_scaled` prevents double-discounting `AV1`/`VP9` on top of an already HEVC-scaled
+///   `raw_bps`, and restores the H.264 equivalent budget (`raw_bps / 0.70`) when an H.264-only host
+///   (e.g. legacy Intel QSV, `fb_df9c2f06`) serves an HEVC-capable controller.
 #[inline]
-pub(crate) fn compute_codec_scaled_bitrate_bps(
+pub fn compute_codec_scaled_bitrate_bps(
     raw_bps: u32,
     codec: VideoFrameCodec,
     coded_pixels: u64,
@@ -4913,6 +4925,13 @@ pub(crate) fn compute_codec_scaled_bitrate_bps(
 ) -> u32 {
     let perceptual_cap =
         compute_perceptual_bitrate_cap_bps(coded_pixels, fps, codec, abundant_network);
+    let eff_raw_bps = if already_hevc_scaled && codec == VideoFrameCodec::H264AnnexB {
+        (f64::from(raw_bps) / VideoFrameCodec::HevcAnnexB.efficiency_factor_vs_h264())
+            .round()
+            .clamp(180_000.0, 100_000_000.0) as u32
+    } else {
+        raw_bps
+    };
     let inc_factor = if !matches!(
         codec,
         VideoFrameCodec::HevcAnnexB | VideoFrameCodec::Av1 | VideoFrameCodec::Vp9
@@ -4925,14 +4944,14 @@ pub(crate) fn compute_codec_scaled_bitrate_bps(
         codec.efficiency_factor_vs_h264().clamp(0.58, 0.90)
     };
     if data_saver {
-        let discounted = (f64::from(raw_bps) * inc_factor).round() as u32;
+        let discounted = (f64::from(eff_raw_bps) * inc_factor).round() as u32;
         let ds_cap = ((f64::from(perceptual_cap) * 0.75).round() as u32).max(220_000);
         return discounted.min(ds_cap).clamp(180_000, 80_000_000);
     }
     if !abundant_network {
-        return raw_bps.min(perceptual_cap).clamp(180_000, 80_000_000);
+        return eff_raw_bps.min(perceptual_cap).clamp(180_000, 80_000_000);
     }
-    let scaled = (f64::from(raw_bps) * inc_factor).round() as u32;
+    let scaled = (f64::from(eff_raw_bps) * inc_factor).round() as u32;
     scaled.min(perceptual_cap).clamp(180_000, 100_000_000)
 }
 
@@ -5233,11 +5252,66 @@ impl TargetSharedStreamState {
     }
 }
 
+/// Per-session cursor capture OR-aggregator (`Issue #131`): tracks which active sessions
+/// currently request OS cursor compositing (`capture_cursor == true`) so a second viewer
+/// connecting in absolute mode (`capture_cursor == false`) or disconnecting never strips the
+/// remote cursor from a View-Only / relative-mouse viewer.
+#[derive(Default)]
+pub struct SessionCursorCaptureAggregator {
+    requesters: Mutex<HashSet<String>>,
+}
+
+impl SessionCursorCaptureAggregator {
+    pub fn set_session(&self, session_id: &str, capture_cursor: bool) -> bool {
+        let mut guard = self.requesters.lock().unwrap_or_else(|e| e.into_inner());
+        if capture_cursor {
+            guard.insert(session_id.to_owned());
+        } else {
+            guard.remove(session_id);
+        }
+        !guard.is_empty()
+    }
+
+    pub fn remove_session(&self, session_id: &str) -> (bool, bool) {
+        let mut guard = self.requesters.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = guard.remove(session_id);
+        (removed, !guard.is_empty())
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.requesters
+            .lock()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false)
+    }
+}
+
+/// Computes cold-start `(h264_bps, hevc_bps)` for a low-RTT overlay peer (`EasyTier`/`Tailscale`)
+/// right after `SubscribeStream` (`ack_count == 0`, `fb_df9c2f06`).
+pub fn compute_overlay_cold_start_initial_bitrates(
+    width: u32,
+    height: u32,
+    udp_active: bool,
+) -> (u32, u32) {
+    let mut ov = VideoQosController::new_for_link(false);
+    ov.set_link_profile(QosLinkProfile::WanP2pDirect);
+    ov.set_overlay_peer(true);
+    ov.set_h264_mode(true);
+    ov.set_fps_cap(60);
+    ov.update_source_resolution(width, height);
+    ov.arm_wan_p2p_or_overlay_slow_start(udp_active);
+    (
+        ov.target_h264_bitrate_bps(false, false, false),
+        ov.target_h264_bitrate_bps(false, false, true),
+    )
+}
+
 struct SharedStreamHub {
     backend_key: usize,
     backend_weak: std::sync::Weak<dyn RemoteHostBackend>,
     targets: Mutex<HashMap<String, TargetSharedStreamState>>,
     active_sessions: Mutex<HashSet<String>>,
+    cursor_capture: SessionCursorCaptureAggregator,
     frame_notify: tokio::sync::Notify,
     worker_notify: tokio::sync::Notify,
 }
@@ -5369,11 +5443,12 @@ pub(crate) fn compute_sw_enc_caps_for_mode(
 
 /// Link-aware `(sw_fps_cap, sw_bps_cap)` wrapper used by `SharedStreamHub::spawn_shared_encode_worker`.
 /// Keeps cold-start SW encoding (`ewma_sw_encode_ms <= 0.0` or `< 10` measured frames) conservatively
-/// capped at `<= 30 FPS / <= 10 Mbps`, unlocking `60 FPS / 20 Mbps` only after `>= 10` measured SW
-/// frames prove `ewma_sw_encode_ms <= 12.0 ms`.
+/// capped at `<= 30 FPS` across ALL link speeds (including mid-session HW MFT `MEError` fallback on
+/// `< 8 Mbps` overlay/WAN links, `fb_df9c2f06`), unlocking `> 30 FPS` only after `>= 10` measured SW
+/// frames prove the host CPU can sustain it.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compute_sw_enc_caps_for_link_with_samples(
+pub fn compute_sw_enc_caps_for_link_with_samples(
     has_explicit_override: bool,
     is_auto_bps: bool,
     sw_max_h: u32,
@@ -5410,14 +5485,18 @@ pub(crate) fn compute_sw_enc_caps_for_link_with_samples(
         };
         return (sw_fps_cap, sw_bps_cap);
     }
-    compute_sw_enc_caps_for_mode(
+    let (mut sw_fps_cap, sw_bps_cap) = compute_sw_enc_caps_for_mode(
         has_explicit_override,
         is_auto_bps,
         sw_max_h,
         ewma_sw_encode_ms,
         preserve_native_2k,
         data_saver,
-    )
+    );
+    if ewma_sw_encode_ms <= 0.0 || measured_sw_frames < 10 {
+        sw_fps_cap = sw_fps_cap.min(30);
+    }
+    (sw_fps_cap, sw_bps_cap)
 }
 
 #[inline]
@@ -5745,11 +5824,20 @@ impl SharedStreamHub {
             backend_weak: Arc::downgrade(backend),
             targets: Mutex::new(HashMap::new()),
             active_sessions: Mutex::new(HashSet::new()),
+            cursor_capture: SessionCursorCaptureAggregator::default(),
             frame_notify: tokio::sync::Notify::new(),
             worker_notify: tokio::sync::Notify::new(),
         });
         map.insert(key, Arc::clone(&hub));
         hub
+    }
+
+    fn set_session_cursor_capture(&self, session_id: &str, capture_cursor: bool) -> bool {
+        self.cursor_capture.set_session(session_id, capture_cursor)
+    }
+
+    fn remove_session_cursor_capture(&self, session_id: &str) -> (bool, bool) {
+        self.cursor_capture.remove_session(session_id)
     }
 
     fn add_active_session(&self, session_id: &str) {
@@ -6957,10 +7045,23 @@ impl SharedStreamHub {
                                 );
                                 if !any_relay_sub && !any_data_saver && !all_abundant_network {
                                     // Preserve low-RTT direct P2P / Overlay clarity floor already
-                                    // permitted by `VideoQosController` (never exceeding BBR `bps`).
+                                    // permitted by `VideoQosController` (never exceeding BBR `bps`,
+                                    // un-scaling HEVC back to H.264 on H.264-only hosts).
+                                    let eff_bps_for_floor = if prefer_hevc
+                                        && codec == VideoFrameCodec::H264AnnexB
+                                    {
+                                        (f64::from(bps)
+                                            / VideoFrameCodec::HevcAnnexB
+                                                .efficiency_factor_vs_h264())
+                                        .round()
+                                        .clamp(180_000.0, 100_000_000.0)
+                                            as u32
+                                    } else {
+                                        bps
+                                    };
                                     let clarity_floor =
                                         compute_low_rtt_direct_clarity_floor_bps(coded_px, codec);
-                                    scaled.max(bps.min(clarity_floor))
+                                    scaled.max(eff_bps_for_floor.min(clarity_floor))
                                 } else {
                                     scaled
                                 }
@@ -10270,6 +10371,34 @@ async fn serve_krp_ws_stream(
                 if link_profile == QosLinkProfile::WanP2pDirect && !saved_saver {
                     qos.arm_wan_p2p_or_overlay_slow_start(leg_udp_active);
                 }
+                // Push updated slow-start bitrate/FPS/QP ceiling into SharedStreamHub BEFORE
+                // emitting the post-migration Frame-0 IDR so WAN P2P legs obey slow-start pacing
+                // instead of blasting uncapped bitrate on Frame 0 (`fb_eb94befc`).
+                if let Some(ref sub_tid) = subscribed_target {
+                    let effective_policy = policy_override
+                        .clone()
+                        .unwrap_or_else(|| backend.entitlement_policy());
+                    sync_qos_to_stream_hub_and_backend(
+                        &session_id,
+                        sub_tid,
+                        &backend,
+                        &stream_hub,
+                        &qos,
+                        &effective_policy,
+                        policy_override.as_ref(),
+                        is_lan,
+                        mask_outbound,
+                        client_accepts_h264,
+                        client_accepts_hevc,
+                        client_accepts_yuv444,
+                        target_supports_yuv444,
+                        target_stream_fps,
+                        &mut frame_interval,
+                        &mut next_frame_at,
+                        &mut extra_stream_slots,
+                        true,
+                    );
+                }
                 qos.force_keyframe = true;
                 next_frame_at = tokio::time::Instant::now();
                 last_inbound_at = Instant::now();
@@ -11003,6 +11132,20 @@ async fn serve_krp_ws_stream(
                                             );
                                         }
                                     }
+                                } else if ext_pkt.ext_id
+                                    == kuku_proto::wire::EXT_ID_KEEPALIVE_PING_V1
+                                    && authenticated
+                                    && frame_is_full_aead
+                                    && let Ok(ping) =
+                                        kuku_proto::wire::KeepalivePingFrame::decode_payload(
+                                            &ext_pkt.payload,
+                                        )
+                                {
+                                    let pong_wire = kuku_proto::wire::KeepalivePongFrame {
+                                        sent_mono_ms: ping.sent_mono_ms,
+                                    }
+                                    .encode_ext_packet();
+                                    let _ = ctrl_tx.send(ServerCtrlOutbound::Binary(pong_wire));
                                 } else if ext_pkt.ext_id == kuku_proto::EXT_ID_PATH_COMMIT_V1
                                     && authenticated
                                     && frame_is_full_aead
@@ -15585,6 +15728,55 @@ fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
     }
 }
 
+/// Resets per-link QoS state for an in-band host leg switch and arms WAN P2P / overlay slow-start
+/// when migrating onto a `WanP2pDirect` leg without data-saver active. Returns `true` if slow-start
+/// was armed.
+fn apply_host_inband_leg_switch_qos(
+    qos: &mut VideoQosController,
+    link_profile: QosLinkProfile,
+    mask_outbound: bool,
+    is_overlay: bool,
+    target_stream_fps: u32,
+    leg_udp_active: bool,
+) -> bool {
+    let saved_saver = qos.is_data_saver();
+    qos.reset_for_link(mask_outbound);
+    qos.set_link_profile(link_profile);
+    qos.set_overlay_peer(is_overlay);
+    qos.set_data_saver(Some(saved_saver));
+    qos.set_fps_cap(target_stream_fps);
+    if link_profile == QosLinkProfile::WanP2pDirect && !saved_saver {
+        qos.arm_wan_p2p_or_overlay_slow_start(leg_udp_active);
+        true
+    } else {
+        false
+    }
+}
+
+/// Pure helper mirroring the Host in-band leg switch QoS sync into `SharedStreamHub`, returning
+/// `(slow_start_armed, paced_fps, target_bitrate_bps)` for a `WanP2pDirect` leg switch.
+pub fn compute_host_inband_wan_leg_switch_sync_params(
+    target_stream_fps: u32,
+    leg_udp_active: bool,
+    data_saver: bool,
+    is_overlay: bool,
+    client_accepts_hevc: bool,
+) -> (bool, u32, u32) {
+    let mut qos = VideoQosController::new();
+    qos.set_data_saver(Some(data_saver));
+    let armed = apply_host_inband_leg_switch_qos(
+        &mut qos,
+        QosLinkProfile::WanP2pDirect,
+        false,
+        is_overlay,
+        target_stream_fps,
+        leg_udp_active,
+    );
+    let paced_fps = qos.effective_stream_fps(target_stream_fps, true);
+    let bps = qos.target_h264_bitrate_bps_for_mode(false, false, client_accepts_hevc, false);
+    (armed, paced_fps, bps)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_qos_to_stream_hub_and_backend(
     session_id: &str,
@@ -17357,7 +17549,9 @@ async fn handle_rpc_text(
             target_id,
             capture_cursor,
         } => {
-            backend.set_cursor_capture(&target_id, capture_cursor);
+            let aggregated_cursor_capture =
+                stream_hub.set_session_cursor_capture(session_id, capture_cursor);
+            backend.set_cursor_capture(&target_id, aggregated_cursor_capture);
             backend.update_controller_session_state(
                 session_id,
                 authenticated_client_id.as_deref(),
@@ -17503,6 +17697,7 @@ async fn handle_rpc_text(
                     let saved_origin_lan = qos.origin_is_lan_direct;
                     let saved_relay_cap = qos.relay_session_cap_kbps();
                     let saved_data_saver = qos.is_data_saver();
+                    let saved_srtt_ms = qos.srtt_ms;
                     if is_same_session_target_switch {
                         qos.clear_in_flight_for_target_switch();
                     } else {
@@ -17517,6 +17712,11 @@ async fn handle_rpc_text(
                         }
                         qos.set_relay_session_cap_kbps(saved_relay_cap);
                         qos.set_data_saver(Some(saved_data_saver));
+                        if saved_srtt_ms > 0.0 {
+                            qos.seed_initial_rtt_ms(
+                                saved_srtt_ms.round().clamp(1.0, 5000.0) as u32,
+                            );
+                        }
                     }
                     cadence.set_data_saver(saved_data_saver);
                     cadence.set_fixed_fps(qos.dynamic_fps() == Some(false));
@@ -23109,19 +23309,28 @@ impl VideoQosController {
         profile: QosLinkProfile,
         user_cap: Option<u32>,
     ) -> bool {
-        profile == QosLinkProfile::WanP2pDirect
-            && !self.data_saver
-            && user_cap.is_none()
-            && self.peer_supports_ack
-            && self.srtt_ms > 0.0
-            && self.srtt_ms < 45.0
-            && !self.in_active_congestion
-            && !self.tcp_demoted
-            && !self.tcp_video_active
-            && self.congested_streak == 0
-            && self.mild_overuse_streak == 0
-            && self.last_queue_delay_ms < 12.0
-            && self.last_render_bloat_ms < 25.0
+        if !matches!(profile, QosLinkProfile::LanDirect | QosLinkProfile::WanP2pDirect)
+            || self.data_saver
+            || user_cap.is_some()
+            || self.in_active_congestion
+            || self.tcp_demoted
+            || self.congested_streak > 0
+            || self.mild_overuse_streak > 0
+            || self.last_queue_delay_ms >= 12.0
+            || self.last_render_bloat_ms >= 25.0
+        {
+            return false;
+        }
+        let is_lan_or_overlay = profile == QosLinkProfile::LanDirect || self.is_overlay_peer;
+        let cold_start_bootstrap = is_lan_or_overlay && self.ack_count == 0;
+        let tcp_ok = !self.tcp_video_active || cold_start_bootstrap;
+        let ack_ok = self.peer_supports_ack || cold_start_bootstrap;
+        let rtt_ok = if cold_start_bootstrap {
+            self.srtt_ms < 45.0
+        } else {
+            self.srtt_ms > 0.0 && self.srtt_ms < 45.0
+        };
+        tcp_ok && ack_ok && rtt_ok
     }
 
     /// Returns `true` ONLY when the current link is verified abundant, low-RTT, and uncongested

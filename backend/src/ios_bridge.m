@@ -3471,15 +3471,21 @@ static void kuku_ios_install_vc_swizzle_on_main(UIViewController *rootVC) {
                         object:nil
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(__unused NSNotification *note) {
-                        dispatch_after(
-                            dispatch_time(DISPATCH_TIME_NOW, 120 * (int64_t)NSEC_PER_MSEC),
-                            dispatch_get_main_queue(),
-                            ^{
-                                kuku_ios_sync_safe_area_css_vars_on_main(
-                                    kuku_ios_find_active_wkwebview_on_main()
-                                );
-                            }
-                        );
+                        static const int64_t kOrientResyncDelaysMs[3] = { 120, 350, 650 };
+                        for (size_t i = 0; i < 3; i++) {
+                            dispatch_after(
+                                dispatch_time(
+                                    DISPATCH_TIME_NOW,
+                                    kOrientResyncDelaysMs[i] * (int64_t)NSEC_PER_MSEC
+                                ),
+                                dispatch_get_main_queue(),
+                                ^{
+                                    kuku_ios_sync_safe_area_css_vars_on_main(
+                                        kuku_ios_find_active_wkwebview_on_main()
+                                    );
+                                }
+                            );
+                        }
                     }];
     });
 }
@@ -3915,11 +3921,40 @@ static void kuku_ios_sync_safe_area_css_vars_on_main(UIView *webView) {
     if (!win && !webView) {
         return;
     }
-    UIEdgeInsets insets = win ? win.safeAreaInsets : webView.safeAreaInsets;
-    double top = insets.top > 0.0 ? (double)insets.top : 0.0;
-    double right = insets.right > 0.0 ? (double)insets.right : 0.0;
-    double bottom = insets.bottom > 0.0 ? (double)insets.bottom : 0.0;
-    double left = insets.left > 0.0 ? (double)insets.left : 0.0;
+    UIEdgeInsets winInsets = win ? win.safeAreaInsets : UIEdgeInsetsZero;
+    UIEdgeInsets wvInsets = webView ? webView.safeAreaInsets : UIEdgeInsetsZero;
+    CGFloat topF = MAX(winInsets.top, wvInsets.top);
+    CGFloat rightF = MAX(winInsets.right, wvInsets.right);
+    CGFloat bottomF = MAX(winInsets.bottom, wvInsets.bottom);
+    CGFloat leftF = MAX(winInsets.left, wvInsets.left);
+
+    static CGFloat g_kuku_max_portrait_top_inset = 0.0;
+    UIWindowScene *ws = win ? win.windowScene : nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    UIInterfaceOrientation sceneOrient = ws ? ws.interfaceOrientation : UIInterfaceOrientationUnknown;
+#pragma clang diagnostic pop
+    if (UIInterfaceOrientationIsPortrait(sceneOrient) ||
+        (sceneOrient == UIInterfaceOrientationUnknown && win && win.bounds.size.height >= win.bounds.size.width)) {
+        if (topF > g_kuku_max_portrait_top_inset) {
+            g_kuku_max_portrait_top_inset = topF;
+        }
+    }
+    if ((UIInterfaceOrientationIsLandscape(sceneOrient) ||
+         (sceneOrient == UIInterfaceOrientationUnknown && win && win.bounds.size.width > win.bounds.size.height)) &&
+        MAX(leftF, rightF) < 1.0 &&
+        [UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone &&
+        g_kuku_max_portrait_top_inset >= 44.0) {
+        // Dynamic Island / FaceID iPhone landscape safety floor (#127): never let stale
+        // UIWindow/WKWebView insets collapse `--kuku-safe-left`/`--kuku-safe-right` to 0px.
+        leftF = g_kuku_max_portrait_top_inset;
+        rightF = g_kuku_max_portrait_top_inset;
+    }
+
+    double top = topF > 0.0 ? (double)topF : 0.0;
+    double right = rightF > 0.0 ? (double)rightF : 0.0;
+    double bottom = bottomF > 0.0 ? (double)bottomF : 0.0;
+    double left = leftF > 0.0 ? (double)leftF : 0.0;
     BOOL isLegacyBackdrop = ([NSProcessInfo processInfo].operatingSystemVersion.majorVersion < 17);
     NSString *js = [NSString stringWithFormat:
         @"(function(){var r=document&&document.documentElement;if(!r||!r.style)return;"
@@ -4069,6 +4104,10 @@ static BOOL kuku_ios_configure_webview_full_bleed_on_main(void) {
     UIView *webView = kuku_ios_find_active_wkwebview_on_main();
     if (!webView) {
         return NO;
+    }
+    UIWindow *win = (webView.window != nil) ? webView.window : kuku_ios_find_primary_window_on_main();
+    if (win && win.rootViewController) {
+        kuku_ios_install_vc_swizzle_on_main(win.rootViewController);
     }
     kuku_ios_install_webview_recovery_delegate_on_main(webView);
     UIScrollView *scrollView = nil;

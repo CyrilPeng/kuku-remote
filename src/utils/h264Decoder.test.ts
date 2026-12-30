@@ -1627,4 +1627,156 @@ describe("AVC level floor and keyframe backoff", () => {
     assert.equal(internals.useAnnexBFallback, true);
     dec.dispose();
   });
+
+  it("fast-escalates iOS < 17 to Annex-B + optimizeForLatency=false by the 2nd error and preserves escalation across setDecoderMode (#127)", () => {
+    const g = globalThis as unknown as {
+      navigator?: { userAgent: string; maxTouchPoints?: number };
+      VideoDecoder?: unknown;
+      EncodedVideoChunk?: unknown;
+    };
+    const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const origVideoDecoder = g.VideoDecoder;
+    const origEncodedChunk = g.EncodedVideoChunk;
+    const configuredCfgs: Array<{
+      codec: string;
+      hardwareAcceleration?: HardwareAcceleration;
+      optimizeForLatency?: boolean;
+      description?: Uint8Array;
+    }> = [];
+
+    class MockEncodedVideoChunk {
+      public readonly type: string;
+      public readonly timestamp: number;
+      public readonly data: Uint8Array;
+      constructor(init: { type: string; timestamp: number; data: Uint8Array }) {
+        this.type = init.type;
+        this.timestamp = init.timestamp;
+        this.data = new Uint8Array(init.data);
+      }
+    }
+    class MockVideoDecoder {
+      public state: "unconfigured" | "configured" | "closed" = "unconfigured";
+      public decodeQueueSize = 0;
+      public configure(cfg: {
+        codec: string;
+        hardwareAcceleration?: HardwareAcceleration;
+        optimizeForLatency?: boolean;
+        description?: Uint8Array;
+      }): void {
+        this.state = "configured";
+        configuredCfgs.push({
+          codec: cfg.codec,
+          hardwareAcceleration: cfg.hardwareAcceleration,
+          optimizeForLatency: cfg.optimizeForLatency,
+          description: cfg.description ? new Uint8Array(cfg.description) : undefined,
+        });
+      }
+      public decode(): void {}
+      public close(): void {
+        this.state = "closed";
+      }
+    }
+
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        userAgent:
+          "Mozilla/5.0 (iPhone; CPU iPhone OS 16_4_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+        maxTouchPoints: 5,
+      },
+      configurable: true,
+    });
+    g.VideoDecoder = MockVideoDecoder;
+    g.EncodedVideoChunk = MockEncodedVideoChunk;
+
+    try {
+      const sps = buildTestSps({ profileIdc: 100, levelIdc: 0x2a, vuiPresent: 0 });
+      const pps = new Uint8Array([0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0]);
+      const idr = new Uint8Array([0x65, 0x88, 0x84, 0x21]);
+      const makeH264KeyPkt = (seq: number): ArrayBuffer => {
+        const nals = [sps, pps, idr];
+        let bodyLen = 0;
+        for (const n of nals) bodyLen += 4 + n.byteLength;
+        const pkt = new ArrayBuffer(20 + bodyLen);
+        const dv = new DataView(pkt);
+        const bytes = new Uint8Array(pkt);
+        dv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
+        dv.setUint32(4, 1920, true);
+        dv.setUint32(8, 1080, true);
+        dv.setUint32(12, seq, true);
+        dv.setUint32(16, 1, true);
+        let off = 20;
+        for (const n of nals) {
+          bytes.set([0, 0, 0, 1], off);
+          off += 4;
+          bytes.set(n, off);
+          off += n.byteLength;
+        }
+        return pkt;
+      };
+
+      const dec = new HardwareH264StreamDecoder(
+        "avc1.64002a",
+        () => {},
+        () => {},
+        () => {},
+        "prefer-hardware"
+      );
+      const internals = dec as unknown as {
+        legacyIosWebKit: boolean;
+        bypassSpsVuiRewrite: boolean;
+        useAnnexBFallback: boolean;
+        hardwareAcceleration: HardwareAcceleration;
+        recentH264ErrorTimestamps: number[];
+        hasDecodedAnyFrame: boolean;
+        errorCount: number;
+        handleH264DecoderError: (w: number, h: number, closeFirst: boolean) => boolean;
+      };
+
+      assert.equal(internals.legacyIosWebKit, true);
+      assert.equal(internals.bypassSpsVuiRewrite, true);
+      assert.equal(internals.useAnnexBFallback, false);
+
+      // Initial configure on iOS < 17 already disables RealTime `optimizeForLatency`
+      assert.equal(dec.decodePacket(makeH264KeyPkt(1)), true);
+      assert.equal(configuredCfgs.length, 1);
+      assert.equal(configuredCfgs[0].optimizeForLatency, false);
+
+      // 1st mid-session error keeps Annex-B off; 2nd error within 60s immediately escalates
+      // to Annex-B + `no-preference` (even if a decoded frame reset `errorCount = 0`).
+      internals.hasDecodedAnyFrame = true;
+      internals.errorCount = 0;
+      internals.handleH264DecoderError(1920, 1080, true);
+      assert.equal(internals.useAnnexBFallback, false);
+      assert.equal(internals.recentH264ErrorTimestamps.length, 1);
+
+      internals.errorCount = 0;
+      internals.handleH264DecoderError(1920, 1080, true);
+      assert.equal(internals.useAnnexBFallback, true);
+      assert.equal(internals.hardwareAcceleration, "no-preference");
+      assert.equal(internals.recentH264ErrorTimestamps.length, 2);
+
+      // Next keyframe configures Annex-B (no avcC description) with `optimizeForLatency: false`
+      assert.equal(dec.decodePacket(makeH264KeyPkt(2)), true);
+      assert.equal(configuredCfgs.length, 2);
+      assert.equal(configuredCfgs[1].description, undefined);
+      assert.equal(configuredCfgs[1].optimizeForLatency, false);
+      assert.equal(configuredCfgs[1].hardwareAcceleration, "no-preference");
+
+      // Manual switch to software decode MUST preserve `useAnnexBFallback` & sliding-window history
+      dec.setDecoderMode("software", "prefer-hardware");
+      assert.equal(internals.useAnnexBFallback, true);
+      assert.equal(internals.bypassSpsVuiRewrite, true);
+      assert.equal(internals.recentH264ErrorTimestamps.length, 2);
+      assert.equal(internals.hardwareAcceleration, "prefer-software");
+      dec.dispose();
+    } finally {
+      if (origNavDesc) {
+        Object.defineProperty(globalThis, "navigator", origNavDesc);
+      } else {
+        delete g.navigator;
+      }
+      g.VideoDecoder = origVideoDecoder;
+      g.EncodedVideoChunk = origEncodedChunk;
+    }
+  });
 });

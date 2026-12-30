@@ -146,3 +146,42 @@ fn bug_d10_02_05_06_and_cr_12_13_linux_ipc_timeout_dmabuf_tray_and_headless_gtk_
         );
     }
 }
+
+#[test]
+fn fb_d7980769_linux_close_minimizes_to_taskbar_when_tray_unavailable_in_lite_and_tauri() {
+    let root = repo_root();
+    let lite_main = fs::read_to_string(root.join("kuku-remote/src-lite/src/main.rs"))
+        .expect("read src-lite/src/main.rs");
+    let lite_service = fs::read_to_string(root.join("kuku-remote/src-lite/src/ui_service.rs"))
+        .expect("read src-lite/src/ui_service.rs");
+    let tauri_lib = fs::read_to_string(root.join("kuku-remote/src-tauri/src/lib.rs"))
+        .expect("read src-tauri/src/lib.rs");
+
+    // 1. kuku-remote-lite: Tray::new error must be logged (never silently swallowed),
+    //    close_requested must check both lite_hide_to_tray & agent_backend.close_to_tray(),
+    //    and when tray is unavailable must minimize to taskbar instead of exiting.
+    assert!(
+        lite_main.contains("Tray::new failed"),
+        "fb_d7980769 regression: src-lite/src/main.rs must log Tray::new failures"
+    );
+    assert!(
+        lite_main.contains("agent_backend.close_to_tray()")
+            && lite_main.contains("MinimizeToTaskbar")
+            && lite_main.contains("app.minimize_window(Window::MAIN)")
+            && lite_main.contains("tray unavailable; minimizing main window to taskbar to keep host online"),
+        "fb_d7980769 regression: src-lite/src/main.rs must minimize to taskbar instead of quitting when tray is unavailable"
+    );
+    assert!(
+        lite_service.contains("set_host_preferences"),
+        "fb_d7980769 regression: src-lite/src/ui_service.rs must synchronize lite_hide_to_tray with agent_backend close_to_tray"
+    );
+
+    // 2. kuku-remote-app (Tauri): CloseRequested must mirror the same safeguard —
+    //    when close_to_tray() is true and has_tray is false, call api.prevent_close() + window.minimize().
+    assert!(
+        tauri_lib.contains("should_minimize_without_tray")
+            && tauri_lib.contains("window.minimize()")
+            && tauri_lib.contains("tray unavailable; minimizing main window to taskbar to keep host online"),
+        "fb_d7980769 regression: src-tauri/src/lib.rs must prevent close and minimize to taskbar when close_to_tray is enabled without a tray"
+    );
+}

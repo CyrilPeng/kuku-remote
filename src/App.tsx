@@ -6780,11 +6780,21 @@ export default function App() {
             .catch(() => {});
           return;
         }
+        const relayId = selectedSelfHostedLatestRef.current;
+        const probeHost = isAndroidMobile && curStageHostId && !document.hidden &&
+          relayId !== OFFICIAL_RELAY_OVERRIDE_ID && (relayId || privateCloudLatestRef.current?.enabled) &&
+          !manualDisconnectIdsRef.current.has(curStageHostId) && !stageReconnectingBusyRef.current &&
+          zeroFrameRelayFailoverPromiseRef.current?.hostId !== curStageHostId &&
+          handoffHoldRef.current?.hostId !== curStageHostId
+          ? curStageHostId : null;
         void remoteApi
-          .resetNetworkStack(null, true)
+          .resetNetworkStack(probeHost, true)
           .then(async (nicActuallyChanged) => {
             if (!nicActuallyChanged) {
               return;
+            }
+            if (probeHost) {
+              logDiag("info", "reconnect.nic", "phase=refresh");
             }
             setSilentUpgradeEpoch((n) => n + 1);
             await refreshHosts();
@@ -6839,7 +6849,7 @@ export default function App() {
       window.removeEventListener("offline", handleNetSwitch);
       navConn?.removeEventListener?.("change", handleNetSwitch);
     };
-  }, [refreshHosts]);
+  }, [refreshHosts, isAndroidMobile]);
 
   // 5-Attempt (`1/5` .. `5/5`) Stage Auto-Reconnect Loop across Wi-Fi / 5G / Relay / LAN switches (图 3)
   const handoffHoldForActiveHost = Boolean(
@@ -6938,6 +6948,7 @@ export default function App() {
 
       const transientRejectStart = { streak: 0, firstAtMs: 0 };
       let confirmedOfflineStreak = 0;
+      let dialFailed = false;
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
         if (cancelled || manualDisconnectIdsRef.current.has(hostId)) {
           return;
@@ -6964,7 +6975,7 @@ export default function App() {
           if (yieldToActiveRelayFailover()) return;
           autoConnectingIdsRef.current.add(hostId);
           ownsAutoConnectToken = true;
-          if (attempt >= 2) {
+          if (attempt >= 2 && (!isAndroidMobile || dialFailed)) {
             await remoteApi.resetNetworkStack(hostId, false).catch(() => {});
             if (cancelled || manualDisconnectIdsRef.current.has(hostId)) return;
             if (yieldToActiveRelayFailover()) return;
@@ -6987,12 +6998,16 @@ export default function App() {
           if (cancelled || manualDisconnectIdsRef.current.has(hostId)) return;
           if (yieldToActiveRelayFailover()) return;
 
+          dialFailed = false;
           let reconnectedView: ConnectedHostView | null = null;
           let kickedOrPausedByHost: unknown = null;
           let transientStartupReject: unknown = null;
           const checkHostRejected = (err: unknown): null => {
+            dialFailed = true;
             const msg = String(err);
             if (
+              (isAndroidMobile && (isPinAuthError(err) || isRateLimitedAuthError(err) ||
+                /AUTH_HOST_KEY_MISMATCH|auth_locked|reconnect_host_mismatch|self_connection_forbidden|circular_control_forbidden/i.test(msg))) ||
               /kicked_by_host_user|manual_rejected|MANUAL_APPROVAL_REJECTED|MANUAL_APPROVAL_TIMEOUT|connection_cancelled/i.test(
                 msg
               )
@@ -7208,33 +7223,50 @@ export default function App() {
                 return;
               }
               const skipDeadMeshDial = confirmedOfflineStreak >= 2 && !rebootGraceActive;
-              if (meshNode && !skipDeadMeshDial) {
-                reconnectedView = await remoteApi
-                  .smartConnectMeshNode(
+              // A self-hosted UDP/relay session has no reusable socket address or official mesh entry.
+              const relayId = selectedSelfHostedLatestRef.current;
+              const hasSelfHosted = relayId !== OFFICIAL_RELAY_OVERRIDE_ID && Boolean(relayId || privateCloud?.enabled);
+              const resolveByHostId =
+                isAndroidMobile && !lanOnlyMode && !meshNode && !lanHit && !dialFailed &&
+                hasSelfHosted && normalizePeerOrHostIdInput(hostId)?.toLowerCase().startsWith("kcremote-");
+              if ((meshNode && !skipDeadMeshDial) || resolveByHostId) {
+                if (resolveByHostId) {
+                  logDiag("info", "reconnect.peer", `attempt=${attempt} phase=resolve`);
+                }
+                const connect = meshNode
+                  ? remoteApi.smartConnectMeshNode(
                     meshNode,
                     savedPin,
-                    selectedSelfHostedLatestRef.current || null,
+                    relayId || null,
                     selectedOfficialLatestRef.current || null,
                     true,
                     true,
                     false,
                     routeOverride
                   )
-                  .catch(checkHostRejected);
-                const postMeshAction = resolveReconnectCompletionAction({
+                  : remoteApi.connectRemoteHost(hostId, null, false, true);
+                reconnectedView = await connect.catch(checkHostRejected);
+                if (resolveByHostId) {
+                  const result = reconnectedView?.connected ? "connected"
+                    : kickedOrPausedByHost ? "rejected" : sawTransientOffline ? "offline" : "unreachable";
+                  logDiag("info", "reconnect.peer", `attempt=${attempt} result=${result}`);
+                }
+                const postConnectAction = resolveReconnectCompletionAction({
                   cancelled,
                   manuallyDisconnected: manualDisconnectIdsRef.current.has(hostId),
                   reconnectedConnected: Boolean(reconnectedView?.connected),
                 });
-                if (postMeshAction === "disconnect_stale") {
+                if (postConnectAction === "disconnect_stale") {
                   if (reconnectedView) {
                     void remoteApi.disconnectRemoteHost(reconnectedView.host_id).catch(() => {});
                   }
                   return;
                 }
-                if (postMeshAction === "abort_retry") {
+                if (postConnectAction === "abort_retry") {
                   return;
                 }
+              } else if (isAndroidMobile && !meshNode && !lanHit && !dialFailed && attempt === 1) {
+                logDiag("info", "reconnect.peer", `no route lanOnly=${lanOnlyMode} selfHosted=${hasSelfHosted}`);
               }
             }
           }
@@ -7377,6 +7409,10 @@ export default function App() {
     retainedHostIdForReconnect,
     stageReconnectTrigger,
     refreshHosts,
+    privateCloud?.enabled,
+    isAndroidMobile,
+    isPinAuthError,
+    isRateLimitedAuthError,
   ]);
 
   // Belt-and-suspenders guard: main window must never stay stranded on the empty `"stage"` card
@@ -9712,7 +9748,18 @@ export default function App() {
                       lastAppliedStreamQualityRef.current = null;
                     }
                   });
-                  if (relativeMouseLockedRef.current) {
+                  const isDesktopReconnectTarget = Boolean(
+                    nextTarget.capabilities.desktop ||
+                      nextTarget.capabilities.node_kind === "windows_desktop" ||
+                      nextTarget.capabilities.node_kind === "mac_os_desktop" ||
+                      nextTarget.capabilities.node_kind === "linux_desktop" ||
+                      nextTarget.capabilities.node_kind === "harmony_os_desktop" ||
+                      nextTarget.capabilities.node_kind === "linux_server"
+                  );
+                  if (
+                    relativeMouseLockedRef.current ||
+                    (viewOnlyModeRef.current && isDesktopReconnectTarget)
+                  ) {
                     void remoteApi
                       .setRemoteCursorCapture(reconnectedView.host_id, nextTarget.id, true)
                       .catch(() => {});
@@ -9924,7 +9971,9 @@ export default function App() {
         const hid = hostIdOverride ?? activeHostIdRef.current;
         const tid = targetIdOverride ?? activeTargetIdRef.current;
         if (hid && tid) {
-          void remoteApi.setRemoteCursorCapture(hid, tid, false).catch(() => {});
+          if (!viewOnlyModeRef.current) {
+            void remoteApi.setRemoteCursorCapture(hid, tid, false).catch(() => {});
+          }
           void remoteApi.releaseRemoteModifiers(hid, tid).catch(() => {});
         }
       }
@@ -10043,6 +10092,25 @@ export default function App() {
       }
     }
   }, [viewOnlyMode, activeHostConnected, stageContextActive, exitRelativeMouseLock, cancelSmartAutoLockTimers]);
+
+  // GitHub #131: keep the host's hardware cursor embedded in the video stream
+  // whenever View-Only mode or relative mouse lock is active on a desktop target.
+  const wantEmbeddedRemoteCursor = Boolean(
+    activeHostConnected &&
+      activeIsDesktop &&
+      stageContextActive &&
+      (relativeMouseLocked || viewOnlyMode)
+  );
+  useEffect(() => {
+    if (!activeHostId || !activeTargetId) return;
+    if (!wantEmbeddedRemoteCursor) return;
+    const hid = activeHostId;
+    const tid = activeTargetId;
+    void remoteApi.setRemoteCursorCapture(hid, tid, true).catch(() => {});
+    return () => {
+      void remoteApi.setRemoteCursorCapture(hid, tid, false).catch(() => {});
+    };
+  }, [activeHostId, activeTargetId, wantEmbeddedRemoteCursor]);
 
   useEffect(() => {
     if (!stageContextActive) {
@@ -12199,6 +12267,16 @@ export default function App() {
   const unlockChecked = useRef(new Set<string>());
   const unlockRetryTimerRef = useRef<number | null>(null);
   const [unlockFrame, setUnlockFrame] = useState<{ host: string; target: string } | null>(null);
+  const androidWindowsStage = isAndroidMobile && desktopUnlockStage &&
+    activeTarget?.capabilities.node_kind === "windows_desktop";
+  useEffect(() => {
+    // Retaining the stage across a disconnect must not retain the previous session's unlock or frame.
+    if (!androidWindowsStage || !needsStageAutoReconnect || activeHostConnected ||
+        !activeHostId || activeHostId !== retainedHostIdForReconnect) return;
+    unlockChecked.current.delete(activeHostId);
+    setUnlockFrame(null);
+  }, [androidWindowsStage, needsStageAutoReconnect, activeHostConnected, activeHostId, retainedHostIdForReconnect]);
+
   const unlockPreference = activeHostId ? autoUnlockMap[activeHostId] : undefined;
   useEffect(() => {
     if (!activeHostId || !activeTargetId || !activeHostConnected || !desktopUnlockStage ||
@@ -13029,7 +13107,9 @@ export default function App() {
       );
     }
 
-    let firstFrameNotified = !switchedHost && renderedFramesInSessionRef.current > 0;
+    // Video counters survive same-host reconnects. Only a new live frame can arm unlock again.
+    let firstFrameNotified = !switchedHost && renderedFramesInSessionRef.current > 0 &&
+      (!androidWindowsStage || unlockChecked.current.has(activeHostId));
     const clearFirstFrameWatchdog = () => {
       if (firstFrameWatchdogTimer) {
         window.clearTimeout(firstFrameWatchdogTimer);
@@ -14043,7 +14123,19 @@ export default function App() {
             sessionHybridBlockedRef.current = false;
             setLiveHybridGfxActive(false);
           }
-          if (relativeMouseLockedRef.current) {
+          const isDesktopSubTarget = Boolean(
+            targetObjForCaps &&
+              (targetObjForCaps.capabilities.desktop ||
+                targetObjForCaps.capabilities.node_kind === "windows_desktop" ||
+                targetObjForCaps.capabilities.node_kind === "mac_os_desktop" ||
+                targetObjForCaps.capabilities.node_kind === "linux_desktop" ||
+                targetObjForCaps.capabilities.node_kind === "harmony_os_desktop" ||
+                targetObjForCaps.capabilities.node_kind === "linux_server")
+          );
+          if (
+            relativeMouseLockedRef.current ||
+            (viewOnlyModeRef.current && isDesktopSubTarget)
+          ) {
             void remoteApi
               .setRemoteCursorCapture(activeHostId, targetIdToSub, true)
               .catch(() => {});
@@ -29095,6 +29187,11 @@ export default function App() {
           >
             {activeSection === "devices" && (
               <DeviceDashboard
+                presenceRelayId={
+                  isAndroidMobile && effectiveSelfHostedRelayId !== OFFICIAL_RELAY_OVERRIDE_ID
+                    ? effectiveSelfHostedRelayId || (privateCloud?.enabled ? "private-cloud" : null)
+                    : null
+                }
                 t={t}
                 isMobile={isMobileUi}
                 cloudEnabled={cloudEnabled}

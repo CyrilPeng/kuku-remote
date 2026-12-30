@@ -924,10 +924,13 @@ async fn tc_067_pre_frame0_oneway_udp_blackhole_sends_single_demote_flag_with_ze
         .await
         .expect("subscribe tc067");
 
-    // Wait for `pre-first-frame UDP blackhole` (~1.0-1.5s) to fire on `is_pre_frame0_cold`.
+    // Wait for `pre-first-frame UDP blackhole` to fire on `is_pre_frame0_cold`.
     // During this window, `FaultHostBackend` suppresses frames so `first_udp_seq == 0`,
     // `last_frag_ms == 0`, and `tcp_frames_rx == 0`!
-    tokio::time::timeout(Duration::from_secs(4), async {
+    // macOS hosts intentionally allow ~6s (`18 * 330ms`) for headless CGVirtualDisplay + SCK
+    // cold-start before declaring a UDP blackhole (fb_eb94befc RC4), while non-macOS stays ~3.3s.
+    let wait_secs = if cfg!(target_os = "macos") { 9 } else { 5 };
+    tokio::time::timeout(Duration::from_secs(wait_secs), async {
         loop {
             let snap = kuku_proto::get_diagnostic_log_snapshot(200, false, false);
             if snap.log_text.contains("pre-first-frame UDP blackhole")
@@ -939,7 +942,7 @@ async fn tc_067_pre_frame0_oneway_udp_blackhole_sends_single_demote_flag_with_ze
         }
     })
     .await
-    .expect("pre-frame0 UDP blackhole watchdog must fire within 4s");
+    .unwrap_or_else(|_| panic!("pre-frame0 UDP blackhole watchdog must fire within {wait_secs}s"));
 
     // Wait 300ms past the old 3x45ms burst window so any accidental 4-packet burst would surface.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1004,5 +1007,143 @@ async fn tc_067_pre_frame0_oneway_udp_blackhole_sends_single_demote_flag_with_ze
     );
 
     client.disconnect();
+    let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn tc_068_multi_session_cursor_capture_or_aggregation_survives_second_viewer_disconnect() {
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
+    use kuku_remote::server::RemoteHostBackend;
+
+    struct CursorCaptureTrackingHost {
+        inner: Arc<FaultHostBackend>,
+        cursor_capture_enabled: Arc<AtomicBool>,
+    }
+
+    impl RemoteHostBackend for CursorCaptureTrackingHost {
+        fn host_identity(&self) -> (String, String, String) {
+            self.inner.host_identity()
+        }
+        fn requires_pin(&self) -> bool {
+            self.inner.requires_pin()
+        }
+        fn verify_pin(&self, pin: Option<&str>) -> bool {
+            self.inner.verify_pin(pin)
+        }
+        fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+            self.inner.verify_pin_channel_bound(tid, proof)
+        }
+        fn staging_dir(&self) -> PathBuf {
+            self.inner.staging_dir()
+        }
+        fn list_targets(&self) -> Vec<kuku_proto::RemoteTargetSummary> {
+            self.inner.list_targets()
+        }
+        fn start_target(&self, target_id: &str) -> Result<(), String> {
+            self.inner.start_target(target_id)
+        }
+        fn stop_target(&self, target_id: &str) -> Result<(), String> {
+            self.inner.stop_target(target_id)
+        }
+        fn clone_target(&self, target_id: &str, new_name: Option<&str>) -> Result<String, String> {
+            self.inner.clone_target(target_id, new_name)
+        }
+        fn list_apps(&self, target_id: &str) -> Result<Vec<kuku_proto::RemoteAppEntry>, String> {
+            self.inner.list_apps(target_id)
+        }
+        fn launch_app(
+            &self,
+            target_id: &str,
+            package: &str,
+            wake_screen: bool,
+            launch_uri: Option<&str>,
+        ) -> Result<String, String> {
+            self.inner
+                .launch_app(target_id, package, wake_screen, launch_uri)
+        }
+        fn install_staged_package(
+            &self,
+            target_id: &str,
+            staged_path: &std::path::Path,
+            reinstall: bool,
+        ) -> Result<(Option<String>, String), String> {
+            self.inner
+                .install_staged_package(target_id, staged_path, reinstall)
+        }
+        fn latest_frame_seq(&self, target_id: &str) -> Option<u32> {
+            self.inner.latest_frame_seq(target_id)
+        }
+        fn latest_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+            self.inner.latest_rgba_frame(target_id)
+        }
+        fn dispatch_input(
+            &self,
+            target_id: &str,
+            pkt: kuku_proto::KrpInputPacket,
+        ) -> Result<(), String> {
+            self.inner.dispatch_input(target_id, pkt)
+        }
+        fn set_cursor_capture(&self, _target_id: &str, capture_cursor: bool) {
+            self.cursor_capture_enabled
+                .store(capture_cursor, Ordering::SeqCst);
+        }
+    }
+
+    let inner = FaultHostBackend::new("tc068-cursor-host", "680068");
+    let cursor_enabled = Arc::new(AtomicBool::new(false));
+    let backend = Arc::new(CursorCaptureTrackingHost {
+        inner,
+        cursor_capture_enabled: Arc::clone(&cursor_enabled),
+    });
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let port = spawn_krp_host_server("127.0.0.1:0", backend, stop_rx)
+        .expect("spawn tc068 cursor host");
+    let addr = format!("127.0.0.1:{port}");
+
+    // Viewer A connects in View-Only mode and requests remote cursor compositing.
+    let viewer_a = KrpRemoteClient::connect(&addr, "viewer-a", "macos", Some("680068".into()), None)
+        .await
+        .expect("viewer A connect");
+    viewer_a
+        .set_cursor_capture("display-0", true)
+        .await
+        .expect("viewer A set_cursor_capture(true)");
+    assert!(
+        cursor_enabled.load(Ordering::SeqCst),
+        "host cursor capture must be enabled after Viewer A requests it"
+    );
+
+    // Viewer B connects in normal mode (`capture_cursor = false`) -> Viewer A MUST keep cursor!
+    let viewer_b = KrpRemoteClient::connect(&addr, "viewer-b", "windows", Some("680068".into()), None)
+        .await
+        .expect("viewer B connect");
+    viewer_b
+        .set_cursor_capture("display-0", false)
+        .await
+        .expect("viewer B set_cursor_capture(false)");
+    assert!(
+        cursor_enabled.load(Ordering::SeqCst),
+        "Viewer B setting capture_cursor=false must NOT disable cursor capture while Viewer A needs it"
+    );
+
+    // Viewer B disconnects -> Viewer A MUST still see the remote cursor!
+    viewer_b.disconnect();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        cursor_enabled.load(Ordering::SeqCst),
+        "Viewer B disconnecting must NOT disable cursor capture while Viewer A is still active"
+    );
+
+    // Viewer A disconnects -> host cursor capture must reset back to false!
+    viewer_a.disconnect();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while cursor_enabled.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("host cursor capture must reset to false once all cursor-requesting viewers disconnect");
+
     let _ = stop_tx.send(true);
 }
