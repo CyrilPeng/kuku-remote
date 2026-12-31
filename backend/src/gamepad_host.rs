@@ -1264,8 +1264,11 @@ mod windows_vigem {
             }
             let path_bytes = &buf[4..];
             let mut wide: Vec<u16> = path_bytes
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
                 .take_while(|&w| w != 0)
                 .collect();
             if wide.is_empty() {
