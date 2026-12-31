@@ -54,6 +54,7 @@ import { DeviceGroupManagerModal } from "./DeviceGroupManagerModal";
 import { BatchHostOtaModal } from "./BatchHostOtaModal";
 import {
   partitionOnlineOffline,
+  partitionSidebarCustomGroups,
   sortDevicesByPriority,
   type DeviceSortMeta,
 } from "../utils/deviceGrouping";
@@ -1006,6 +1007,34 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     return [...visibleFiltered, ...filteredBookmarkItems];
   }, [emulatorSupportEnabled, filteredItems, filteredBookmarkItems]);
 
+  const sidebarGroupPartition = useMemo(
+    () =>
+      partitionSidebarCustomGroups({
+        customGroups,
+        myDevices,
+        vmDevices,
+        bookmarkItems: filteredBookmarkItems,
+        managerItems: filteredManagerItems,
+        getDeviceId: (item) =>
+          item.kind === "connected"
+            ? item.host.host_id
+            : item.kind === "cloud"
+            ? item.node.device_id
+            : item.deviceId,
+        isDeviceInGroup,
+        hasSearchQuery: Boolean(q),
+      }),
+    [
+      customGroups,
+      myDevices,
+      vmDevices,
+      filteredBookmarkItems,
+      filteredManagerItems,
+      isDeviceInGroup,
+      q,
+    ]
+  );
+
   const assignableDevices = useMemo<AssignableDeviceSummary[]>(() => {
     const seen = new Set<string>();
     const list: AssignableDeviceSummary[] = [];
@@ -1931,7 +1960,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 >
                   <ChevronRight className={`ku-sec-chevron size-3.5 shrink-0${collapsedSec.my ? "" : " is-open"}`} />
                   <span>
-                    {t("proHome.sectionMyDevices")} ({myDevices.length})
+                    {t("proHome.sectionMyDevices")} ({sidebarGroupPartition.mySectionDeviceCount})
                   </span>
                 </Button>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
@@ -1954,49 +1983,6 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 </div>
               </div>
 
-              {customGroups.map((grp) => {
-                const grpItems = filteredManagerItems.filter((item) => {
-                  const devId =
-                    item.kind === "connected"
-                      ? item.host.host_id
-                      : item.kind === "cloud"
-                      ? item.node.device_id
-                      : item.deviceId;
-                  return isDeviceInGroup(devId, grp.id);
-                });
-                const secKey = `custom_${grp.id}`;
-                return (
-                  <div key={grp.id} style={{ marginBottom: 4 }}>
-                    <Button variant="ghost"
-                      type="button"
-                      className="kr-pro-sec-toggle"
-                      style={{ padding: "4px 8px", width: "100%" }}
-                      aria-expanded={!collapsedSec[secKey]}
-                      onClick={() => setCollapsedSec((p) => ({ ...p, [secKey]: !p[secKey] }))}
-                    >
-                      <ChevronRight className={`ku-sec-chevron size-3.5 shrink-0${collapsedSec[secKey] ? "" : " is-open"}`} />
-                      <span>
-                        {grp.name} ({grpItems.length})
-                      </span>
-                    </Button>
-                    <div
-                      className="ku-sec-accordion"
-                      data-open={!collapsedSec[secKey] ? "true" : "false"}
-                      aria-hidden={collapsedSec[secKey] || undefined}
-                      inert={collapsedSec[secKey] || undefined}
-                    >
-                      <div className="ku-sec-accordion-inner">
-                        {renderSidebarSubgroups(grpItems, sidebarItemSortMeta, (item, isOffline) =>
-                          item.kind === "bookmark"
-                            ? renderBookmarkSidebarRow(item, `${grp.id}:`, 30, isOffline)
-                            : renderMySidebarRow(item, `${grp.id}:`, 30, isOffline)
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-
               <div
                 className="ku-sec-accordion"
                 data-open={!collapsedSec.my ? "true" : "false"}
@@ -2005,7 +1991,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               >
                 <div className="ku-sec-accordion-inner">
                   {cloudNodesLoading &&
-                    myDevices.length === 0 && (
+                    sidebarGroupPartition.mySectionDeviceCount === 0 && (
                       <div
                         style={{
                           padding: "10px 12px",
@@ -2017,15 +2003,84 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       </div>
                     )}
 
-                  {renderSidebarSubgroups(myDevices, sidebarItemSortMeta, (item, isOffline) =>
-                    renderMySidebarRow(item, "", 32, isOffline)
+                  {sidebarGroupPartition.customGroupBuckets.map(({ group: grp, items: grpItems }) => {
+                    const secKey = `custom_${grp.id}`;
+                    return (
+                      <div key={grp.id} className="mb-1 pl-2">
+                        <Button variant="ghost"
+                          type="button"
+                          className="kr-pro-sec-toggle"
+                          style={{ padding: "4px 6px", width: "100%" }}
+                          aria-expanded={!collapsedSec[secKey]}
+                          onClick={() => setCollapsedSec((p) => ({ ...p, [secKey]: !p[secKey] }))}
+                        >
+                          <ChevronRight className={`ku-sec-chevron size-3.5 shrink-0${collapsedSec[secKey] ? "" : " is-open"}`} />
+                          <span className="truncate">
+                            {grp.name} ({grpItems.length})
+                          </span>
+                        </Button>
+                        <div
+                          className="ku-sec-accordion"
+                          data-open={!collapsedSec[secKey] ? "true" : "false"}
+                          aria-hidden={collapsedSec[secKey] || undefined}
+                          inert={collapsedSec[secKey] || undefined}
+                        >
+                          <div className="ku-sec-accordion-inner">
+                            {renderSidebarSubgroups(grpItems, sidebarItemSortMeta, (item, isOffline) =>
+                              item.kind === "bookmark"
+                                ? renderBookmarkSidebarRow(item, `${grp.id}:`, 30, isOffline)
+                                : renderMySidebarRow(item, `${grp.id}:`, 30, isOffline)
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {sidebarGroupPartition.showUngroupedSubfolder ? (
+                    <div className="mb-1 pl-2">
+                      <Button variant="ghost"
+                        type="button"
+                        className="kr-pro-sec-toggle"
+                        style={{ padding: "4px 6px", width: "100%" }}
+                        aria-expanded={!collapsedSec.my_ungrouped}
+                        onClick={() =>
+                          setCollapsedSec((p) => ({ ...p, my_ungrouped: !p.my_ungrouped }))
+                        }
+                      >
+                        <ChevronRight className={`ku-sec-chevron size-3.5 shrink-0${collapsedSec.my_ungrouped ? "" : " is-open"}`} />
+                        <span className="truncate">
+                          {t("proHome.subgroupUngrouped")} ({sidebarGroupPartition.ungroupedMyDevices.length})
+                        </span>
+                      </Button>
+                      <div
+                        className="ku-sec-accordion"
+                        data-open={!collapsedSec.my_ungrouped ? "true" : "false"}
+                        aria-hidden={collapsedSec.my_ungrouped || undefined}
+                        inert={collapsedSec.my_ungrouped || undefined}
+                      >
+                        <div className="ku-sec-accordion-inner">
+                          {renderSidebarSubgroups(
+                            sidebarGroupPartition.ungroupedMyDevices,
+                            sidebarItemSortMeta,
+                            (item, isOffline) => renderMySidebarRow(item, "", 30, isOffline)
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    renderSidebarSubgroups(
+                      sidebarGroupPartition.ungroupedMyDevices,
+                      sidebarItemSortMeta,
+                      (item, isOffline) => renderMySidebarRow(item, "", 32, isOffline)
+                    )
                   )}
                 </div>
               </div>
             </div>
 
             {/* Group 2: Virtual Devices (KuKuVM) */}
-            {emulatorSupportEnabled && vmDevices.length > 0 && (
+            {emulatorSupportEnabled && sidebarGroupPartition.ungroupedVmDevices.length > 0 && (
               <div className="kr-pro-sec">
                 <div className="kr-pro-sec-header">
                   <Button variant="ghost"
@@ -2038,7 +2093,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   >
                     <ChevronRight className={`ku-sec-chevron size-3.5 shrink-0${collapsedSec.vm ? "" : " is-open"}`} />
                     <span>
-                      {t("proHome.sectionVmDevices")} ({vmDevices.length})
+                      {t("proHome.sectionVmDevices")} ({sidebarGroupPartition.ungroupedVmDevices.length})
                     </span>
                   </Button>
                 </div>
@@ -2050,7 +2105,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   inert={collapsedSec.vm || undefined}
                 >
                   <div className="ku-sec-accordion-inner">
-                    {renderSidebarSubgroups(vmDevices, sidebarItemSortMeta, (item, isOffline) => {
+                    {renderSidebarSubgroups(sidebarGroupPartition.ungroupedVmDevices, sidebarItemSortMeta, (item, isOffline) => {
                       const selected =
                         (activeSection === "devices" &&
                           paneMode === "device" &&
@@ -2127,7 +2182,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             )}
 
             {/* Group 3: Recent / Saved Bookmarks (Peer ID & direct saved hosts not in cloudNodes) */}
-            {filteredBookmarkItems.length > 0 && (
+            {sidebarGroupPartition.ungroupedBookmarkItems.length > 0 && (
               <div className="kr-pro-sec">
                 <div className="kr-pro-sec-header">
                   <Button variant="ghost"
@@ -2140,7 +2195,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   >
                     <ChevronRight className={`ku-sec-chevron size-3.5 shrink-0${collapsedSec.saved ? "" : " is-open"}`} />
                     <span>
-                      {t("hosts.recentSavedTitle")} ({filteredBookmarkItems.length})
+                      {t("hosts.recentSavedTitle")} ({sidebarGroupPartition.ungroupedBookmarkItems.length})
                     </span>
                   </Button>
                 </div>
@@ -2153,7 +2208,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 >
                   <div className="ku-sec-accordion-inner">
                     {renderSidebarSubgroups(
-                      filteredBookmarkItems,
+                      sidebarGroupPartition.ungroupedBookmarkItems,
                       sidebarItemSortMeta,
                       (item, isOffline) => renderBookmarkSidebarRow(item, "", 32, isOffline)
                     )}

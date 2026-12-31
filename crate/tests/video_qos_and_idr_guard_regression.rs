@@ -1877,7 +1877,10 @@ fn crash_305bae71_nvenc_seh_trampoline_and_d3d11_capture_isolation_invariants() 
         "crash_305bae71 regression: nvenc_seh.c must implement MSVC SEH __try/__except returning 0x7FFF0001u"
     );
     for sym in [
+        "kuku_nvenc_seh_open_session_ex",
         "kuku_nvenc_seh_init_encoder",
+        "kuku_nvenc_seh_create_bitstream",
+        "kuku_nvenc_seh_destroy_bitstream",
         "kuku_nvenc_seh_reconfigure",
         "kuku_nvenc_seh_register_resource",
         "kuku_nvenc_seh_unregister_resource",
@@ -1887,10 +1890,97 @@ fn crash_305bae71_nvenc_seh_trampoline_and_d3d11_capture_isolation_invariants() 
         "kuku_nvenc_seh_lock_bitstream",
         "kuku_nvenc_seh_unlock_bitstream",
         "kuku_nvenc_seh_destroy_encoder",
+        "kuku_nvenc_seh_get_max_supported_version",
+        "kuku_nvenc_seh_create_instance",
+        "kuku_nvenc_seh_get_last_error_string",
+        "kuku_nvenc_seh_get_encode_guid_count",
+        "kuku_nvenc_seh_get_encode_guids",
+        "kuku_nvenc_seh_get_encode_caps",
+        "kuku_nvenc_seh_get_encode_preset_config",
+        "kuku_nvenc_seh_get_encode_preset_config_ex",
     ] {
         assert!(
             nvenc_seh_c.contains(sym) && nvenc_d3d11_rs.contains(sym),
-            "crash_305bae71 regression: SEH trampoline symbol `{sym}` missing from nvenc_seh.c or nvenc_d3d11.rs"
+            "crash_305bae71/crash_03befead regression: SEH trampoline symbol `{sym}` missing from nvenc_seh.c or nvenc_d3d11.rs"
+        );
+    }
+}
+
+#[test]
+fn crash_03befead_complete_nvenc_ffi_seh_and_veh_suppression_invariants() {
+    let nvenc_d3d11_rs = include_str!("../src/win_enc/nvenc_d3d11.rs");
+    let nvenc_seh_c = include_str!("../src/win_enc/nvenc_seh.c");
+
+    // 1. Every single one of the 21 NVENC FFI wrappers in nvenc_d3d11.rs must acquire
+    // `enter_win_seh_suppression()` before calling `raw_seh::kuku_nvenc_seh_*`, so first-chance
+    // VEH never writes a phantom signal file for caught driver SEH faults.
+    let veh_guard_count = nvenc_d3d11_rs
+        .matches("kuku_proto::enter_win_seh_suppression()")
+        .count();
+    assert!(
+        veh_guard_count >= 21,
+        "crash_03befead regression: expected >=21 enter_win_seh_suppression() guards covering all NVENC FFI wrappers, found {veh_guard_count}"
+    );
+
+    // 2. Zero raw direct invocations of the 8 init/query/error NVENC function pointers outside
+    // `mod raw_seh` (all must go through `kuku_nvenc_seh_*`).
+    let after_raw_seh = nvenc_d3d11_rs
+        .split_once("fn record_nvenc_seh_crash_and_trip_breaker(")
+        .expect("record_nvenc_seh_crash_and_trip_breaker boundary")
+        .1;
+    for forbidden_raw_call in [
+        "get_max_ver(&mut",
+        "(module.create_instance)(",
+        "get_err(encoder)",
+        "get_cnt(encoder,",
+        "get_guids(encoder,",
+        "get_caps(encoder,",
+        "get_ex(\n",
+        "get_legacy(encoder,",
+    ] {
+        assert!(
+            !after_raw_seh.contains(forbidden_raw_call),
+            "crash_03befead regression: found unwrapped raw NVENC FFI call `{forbidden_raw_call}` in nvenc_d3d11.rs"
+        );
+    }
+
+    // 3. `nvenc_seh.c` must check GUID layout parity with Win32 `GUID` and copy last-error strings
+    // inside `__try / __except` rather than returning raw driver pointers across the FFI boundary.
+    assert!(
+        nvenc_seh_c.contains("sizeof(kuku_nvenc_guid_t) == sizeof(GUID)")
+            && nvenc_seh_c.contains("kuku_nvenc_seh_get_last_error_string_inner")
+            && nvenc_seh_c.contains("kuku_nvenc_seh_get_encode_caps_inner")
+            && nvenc_seh_c.contains("kuku_nvenc_seh_get_encode_preset_config_inner")
+            && nvenc_seh_c.contains("kuku_nvenc_seh_get_encode_preset_config_ex_inner"),
+        "crash_03befead regression: nvenc_seh.c must guard all GUID-taking and last-error-string NVENC calls inside noinline __try/__except helpers"
+    );
+
+    // 4. `crash.rs` must suppress ONLY first-chance `veh_crash_filter` via lock-free
+    // `WIN_VEH_SUPPRESSION` while leaving `seh_crash_filter` (`SetUnhandledExceptionFilter`) intact.
+    // Guard sibling `../../shared/` read for standalone flattened `kukuvm/kuku-remote` CI
+    // (this assertion is also enforced directly inside `kuku-proto`'s own `crash.rs` unit tests).
+    let crash_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shared/kuku-proto/src/crash.rs");
+    if crash_path.is_file() {
+        let crash_rs = std::fs::read_to_string(&crash_path).expect("read shared/kuku-proto/src/crash.rs");
+        let veh_fn = crash_rs
+            .split_once("unsafe extern \"system\" fn veh_crash_filter(")
+            .expect("veh_crash_filter")
+            .1
+            .split_once("unsafe extern \"system\" fn seh_crash_filter(")
+            .expect("seh_crash_filter");
+        assert!(
+            veh_fn.0.contains("WIN_VEH_SUPPRESSION.is_suppressed("),
+            "crash_03befead regression: veh_crash_filter must check WIN_VEH_SUPPRESSION before writing signal file"
+        );
+        let seh_fn = veh_fn
+            .1
+            .split_once("SetUnhandledExceptionFilter")
+            .expect("SetUnhandledExceptionFilter")
+            .0;
+        assert!(
+            !seh_fn.contains("WIN_VEH_SUPPRESSION"),
+            "crash_03befead regression: seh_crash_filter (SetUnhandledExceptionFilter) must NEVER be suppressed so genuine unhandled crashes are always captured"
         );
     }
 }
