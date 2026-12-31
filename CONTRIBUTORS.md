@@ -16,26 +16,26 @@
 | [@ra9fael](https://github.com/ra9fael) | 1 | [#42](https://github.com/kukuvm/kuku-remote/pull/42) | 2026-12-19 |
 | [@MonteNegroX](https://github.com/MonteNegroX) | 1 | [#98](https://github.com/kukuvm/kuku-remote/pull/98) | 2026-12-24 |
 | [@r0n9](https://github.com/r0n9) | 1 | [#119](https://github.com/kukuvm/kuku-remote/pull/119) | 2026-12-29 |
-| [@Azincc](https://github.com/Azincc) | 1 | [#123](https://github.com/kukuvm/kuku-remote/pull/123) | 2026-12-29 |
-| [@YozoraTempest](https://github.com/YozoraTempest) | 1 | [#126](https://github.com/kukuvm/kuku-remote/pull/126) | 2026-12-29 |
-| [@CyrilPeng](https://github.com/CyrilPeng) | 1 | [#129](https://github.com/kukuvm/kuku-remote/pull/129) | 2026-12-29 |
 | [@yixing233](https://github.com/yixing233) | 1 | [#134](https://github.com/kukuvm/kuku-remote/pull/134) | 2026-12-31 |
+| [@Azincc](https://github.com/Azincc) | 1 | [#123](https://github.com/kukuvm/kuku-remote/pull/123) | 2026-12-31 |
+| [@CyrilPeng](https://github.com/CyrilPeng) | 1 | [#129](https://github.com/kukuvm/kuku-remote/pull/129) | 2026-12-31 |
+| [@YozoraTempest](https://github.com/YozoraTempest) | 1 | [#126](https://github.com/kukuvm/kuku-remote/pull/126) | 2026-12-31 |
 
 ## Integrated Pull Request Ledger
 
 | PR | Contributor | Date | Status / Release | Title |
 | --- | --- | --- | --- | --- |
-| [#134](https://github.com/kukuvm/kuku-remote/pull/134) | [@yixing233](https://github.com/yixing233) | 2026-12-31 | Integrated (v0.1.9.061) | fix(android): forward external mouse wheel events to the remote desktop |
-| [#130](https://github.com/kukuvm/kuku-remote/pull/130) | [@taogl88](https://github.com/taogl88) | 2026-12-30 | Integrated (v0.1.9.058) | fix: restore self-hosted presence and Windows unlock on Android reconnect |
-| [#129](https://github.com/kukuvm/kuku-remote/pull/129) | [@CyrilPeng](https://github.com/CyrilPeng) | 2026-12-29 | Integrated (v0.1.9.056) | fix(transfer): 支持直接发起文件传输并在关闭远程桌面时保留传输任务 |
-| [#128](https://github.com/kukuvm/kuku-remote/pull/128) | [@taogl88](https://github.com/taogl88) | 2026-12-29 | Integrated (v0.1.9.055) | fix(windows): handle LockApp on the Default desktop before probing Winlogon |
-| [#126](https://github.com/kukuvm/kuku-remote/pull/126) | [@YozoraTempest](https://github.com/YozoraTempest) | 2026-12-29 | Integrated (v0.1.9.054) | Fix absolute pointer mapping on niri hosts using DRM capture |
-| [#124](https://github.com/kukuvm/kuku-remote/pull/124) | [@taogl88](https://github.com/taogl88) | 2026-12-29 | Integrated (v0.1.9.053) | fix: wait for paired identity before first-frame desktop unlock |
-| [#123](https://github.com/kukuvm/kuku-remote/pull/123) | [@Azincc](https://github.com/Azincc) | 2026-12-29 | Integrated (v0.1.9.053) | fix(video): reduce drag latency and prevent spurious TCP demotion on UDP-only links |
-| [#119](https://github.com/kukuvm/kuku-remote/pull/119) | [@r0n9](https://github.com/r0n9) | 2026-12-29 | Integrated (v0.1.9.051) | fix(macos): VideoToolbox deadlock fix (PR #119 Commit 1 cherry-picked) |
+| [#129](https://github.com/kukuvm/kuku-remote/pull/129) | [@CyrilPeng](https://github.com/CyrilPeng) | 2026-12-31 | Merged | fix(transfer): 支持直接发起文件传输并在关闭远程桌面时保留传输任务 |
+| [#126](https://github.com/kukuvm/kuku-remote/pull/126) | [@YozoraTempest](https://github.com/YozoraTempest) | 2026-12-31 | Merged | Fix absolute pointer mapping on niri hosts using DRM capture |
+| [#124](https://github.com/kukuvm/kuku-remote/pull/124) | [@taogl88](https://github.com/taogl88) | 2026-12-31 | Merged | fix: wait for paired identity before first-frame desktop unlock |
+| [#123](https://github.com/kukuvm/kuku-remote/pull/123) | [@Azincc](https://github.com/Azincc) | 2026-12-31 | Merged | fix(video): reduce drag latency and prevent spurious TCP demotion on UDP-only links |
+| [#109](https://github.com/kukuvm/kuku-remote/pull/109) | [@ArtichoKaleyard](https://github.com/ArtichoKaleyard) | 2026-12-31 | Merged | fix(windows): prevent idle secondary displays from stalling capture |
+| [#134](https://github.com/kukuvm/kuku-remote/pull/134) | [@yixing233](https://github.com/yixing233) | 2026-12-31 | Merged | fix(android): forward external mouse wheel events to the remote desktop |
+| [#130](https://github.com/kukuvm/kuku-remote/pull/130) | [@taogl88](https://github.com/taogl88) | 2026-12-31 | Merged | fix: restore self-hosted presence and Windows unlock on Android reconnect |
+| [#128](https://github.com/kukuvm/kuku-remote/pull/128) | [@taogl88](https://github.com/taogl88) | 2026-12-31 | Merged | fix(windows): handle LockApp on the Default desktop before probing Winlogon |
+| [#119](https://github.com/kukuvm/kuku-remote/pull/119) | [@r0n9](https://github.com/r0n9) | 2026-12-29 | Integrated (v0.1.9.051) | fix(macos): VideoToolbox deadlock fix (PR #119 Commit 1 merged into main) |
 | [#121](https://github.com/kukuvm/kuku-remote/pull/121) | [@Ryan119911](https://github.com/Ryan119911) | 2026-12-28 | Merged | fix(input): 修复 Linux root helper 静置唤醒误发 Shift 及 Windows 远控 Shift 输入法双端同切 |
 | [#115](https://github.com/kukuvm/kuku-remote/pull/115) | [@Ryan119911](https://github.com/Ryan119911) | 2026-12-27 | Merged | fix(input): 修复 Windows 远控强制切英文输入法及嵌套远控输入法中英文循环切换 |
-| [#109](https://github.com/kukuvm/kuku-remote/pull/109) | [@ArtichoKaleyard](https://github.com/ArtichoKaleyard) | 2026-12-25 | Integrated (v0.1.9.044) | fix(windows): prevent idle secondary displays from stalling capture |
 | [#105](https://github.com/kukuvm/kuku-remote/pull/105) | [@taogl88](https://github.com/taogl88) | 2026-12-25 | Merged | feat: gate Android auto-unlock on a verified Windows password field |
 | [#98](https://github.com/kukuvm/kuku-remote/pull/98) | [@MonteNegroX](https://github.com/MonteNegroX) | 2026-12-24 | Merged | docs: add Russian translation of README |
 | [#93](https://github.com/kukuvm/kuku-remote/pull/93) | [@ArtichoKaleyard](https://github.com/ArtichoKaleyard) | 2026-12-23 | Merged | fix(macos): restore active remote stage on Dock reopen |
