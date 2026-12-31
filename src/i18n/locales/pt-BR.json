@@ -4029,7 +4029,10 @@
     "errChannelFailed": "Falha ao abrir canal shell/PTY SSH remoto.",
     "errConfigInvalid": "Configuração SSH inválida. Verifique host, porta, usuário e credenciais.",
     "errSyncInitRequired": "Defina uma frase-senha primeiro para iniciar o cofre E2EE da conta.",
-    "errSyncUnlockRequired": "Desbloqueie o cofre E2EE para acessar a configuração SSH deste dispositivo."
+    "errSyncUnlockRequired": "Desbloqueie o cofre E2EE para acessar a configuração SSH deste dispositivo.",
+    "errSyncVaultDecryptFailed": "Falha ao descriptografar o cofre de sincronização criptografado na nuvem (chave ou revisão de sincronização incompatível). Digite novamente sua frase-senha de sincronização para desbloquear e tente novamente.",
+    "errSyncVaultCorrupted": "Falha na verificação de integridade do cofre de sincronização criptografado na nuvem. Tente sincronizar novamente ou desbloqueie o cofre outra vez.",
+    "errSyncVaultEncryptFailed": "Falha ao criptografar o cofre de sincronização na nuvem. Desbloqueie o cofre novamente e tente outra vez."
   },
   "endpointSwitch": {
     "label": "Endereço de conexão",
@@ -4737,5 +4740,39 @@
     "queueBatchMeta": "{hosts} hosts · {failed} falhas · {skipped} ignorados",
     "queueCancelBtn": "Cancelar",
     "queueRetryBtn": "Tentar novamente"
+  },
+  "accountEmail": {
+    "relayBadge": "E-mail temporário OAuth",
+    "bindBtn": "Vincular e-mail",
+    "changeBtn": "Alterar e-mail",
+    "relayHint": "Você está usando um e-mail temporário OAuth. Vincule um e-mail real e defina uma senha para entrar diretamente sem proxy/VPN mantendo sua vinculação OAuth intacta.",
+    "bindModalTitle": "Vincular endereço de e-mail",
+    "changeModalTitle": "Alterar endereço de e-mail",
+    "currentEmailLabel": "E-mail atual",
+    "newEmailLabel": "Novo endereço de e-mail",
+    "newEmailPlaceholder": "Digite seu endereço de e-mail",
+    "sendCodeBtn": "Enviar código",
+    "codeLabel": "Código de verificação de e-mail",
+    "codePlaceholder": "Digite o código de 6 dígitos",
+    "currentPasswordLabel": "Senha atual",
+    "currentPasswordPlaceholder": "Digite sua senha atual para confirmar",
+    "setPasswordOptionalLabel": "Definir também uma senha de login (opcional, mín. 6 caracteres)",
+    "setPasswordOptionalPlaceholder": "Deixe em branco para pular por enquanto",
+    "totpLabel": "Código 2FA do autenticador",
+    "totpPlaceholder": "Digite o código de 6 dígitos",
+    "confirmBindBtn": "Confirmar e vincular e-mail",
+    "confirmChangeBtn": "Confirmar alteração de e-mail",
+    "codeSentToast": "Código de verificação enviado para o novo e-mail.",
+    "otpNotRequiredHint": "O servidor não exige código por e-mail; você pode enviar diretamente.",
+    "bindSuccessToast": "E-mail vinculado com sucesso! Agora você pode entrar diretamente com este e-mail.",
+    "changeSuccessToast": "Endereço de e-mail atualizado com sucesso!",
+    "passwordMinLenError": "A senha deve ter pelo menos 6 caracteres",
+    "totpRequiredError": "Digite o código de 6 dígitos do autenticador",
+    "legacyCoreFallbackDesc": "Esta versão do núcleo do cliente ainda não oferece suporte à alteração de e-mail no app. Abra a Central de Controle no navegador.",
+    "legacyCoreFallbackToast": "A vinculação de e-mail no app requer um núcleo mais recente. Abrindo a Central de Controle.",
+    "openControlCenterBtn": "Abrir Central de Controle",
+    "setPasswordTitle": "Definir senha de login",
+    "setPasswordBtn": "Definir senha",
+    "passwordSetToast": "Senha de login definida com sucesso!"
   }
 }

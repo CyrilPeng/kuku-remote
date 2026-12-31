@@ -4029,7 +4029,10 @@
     "errChannelFailed": "No se pudo abrir canal PTY SSH.",
     "errConfigInvalid": "Configuración SSH inválida.",
     "errSyncInitRequired": "Define primero una frase clave para la bóveda.",
-    "errSyncUnlockRequired": "Desbloquea la bóveda para ver la config SSH."
+    "errSyncUnlockRequired": "Desbloquea la bóveda para ver la config SSH.",
+    "errSyncVaultDecryptFailed": "No se pudo descifrar la bóveda de sincronización cifrada en la nube (clave o versión de sincronización no coincide). Vuelve a introducir tu frase clave de sincronización para desbloquearla e inténtalo de nuevo.",
+    "errSyncVaultCorrupted": "Falló la verificación de integridad de la bóveda de sincronización cifrada en la nube. Vuelve a intentar la sincronización o desbloquea la bóveda nuevamente.",
+    "errSyncVaultEncryptFailed": "No se pudo cifrar la bóveda de sincronización en la nube. Desbloquea la bóveda nuevamente e inténtalo de nuevo."
   },
   "endpointSwitch": {
     "label": "Dirección de conexión",
@@ -4737,5 +4740,39 @@
     "queueBatchMeta": "{hosts} hosts · {failed} fallidos · {skipped} omitidos",
     "queueCancelBtn": "Cancelar",
     "queueRetryBtn": "Reintentar"
+  },
+  "accountEmail": {
+    "relayBadge": "Correo temporal OAuth",
+    "bindBtn": "Vincular correo",
+    "changeBtn": "Cambiar correo",
+    "relayHint": "Usas un correo temporal de OAuth. Vincula un correo real y establece una contraseña para iniciar sesión directamente sin proxy/VPN manteniendo intacta tu vinculación OAuth.",
+    "bindModalTitle": "Vincular correo electrónico",
+    "changeModalTitle": "Cambiar correo electrónico",
+    "currentEmailLabel": "Correo actual",
+    "newEmailLabel": "Nuevo correo electrónico",
+    "newEmailPlaceholder": "Introduce tu correo electrónico",
+    "sendCodeBtn": "Enviar código",
+    "codeLabel": "Código de verificación",
+    "codePlaceholder": "Introduce el código de 6 dígitos",
+    "currentPasswordLabel": "Contraseña actual",
+    "currentPasswordPlaceholder": "Introduce tu contraseña actual para verificar",
+    "setPasswordOptionalLabel": "Establecer también contraseña (opcional, mín. 6 caracteres)",
+    "setPasswordOptionalPlaceholder": "Déjalo vacío para omitirlo por ahora",
+    "totpLabel": "Código 2FA de autenticador",
+    "totpPlaceholder": "Introduce el código de 6 dígitos",
+    "confirmBindBtn": "Confirmar y vincular correo",
+    "confirmChangeBtn": "Confirmar cambio de correo",
+    "codeSentToast": "Código de verificación enviado a tu nuevo correo.",
+    "otpNotRequiredHint": "El servidor no exige código de verificación por correo; puedes enviar directamente.",
+    "bindSuccessToast": "¡Correo vinculado correctamente! Ahora puedes iniciar sesión directamente con él.",
+    "changeSuccessToast": "¡Correo electrónico actualizado correctamente!",
+    "passwordMinLenError": "La contraseña debe tener al menos 6 caracteres",
+    "totpRequiredError": "Introduce el código de autenticador de 6 dígitos",
+    "legacyCoreFallbackDesc": "Esta versión del núcleo del cliente aún no admite cambiar el correo en la app. Abre el Centro de Control en el navegador.",
+    "legacyCoreFallbackToast": "Se requiere un núcleo más reciente para vincular el correo en la app. Abriendo el Centro de Control.",
+    "openControlCenterBtn": "Abrir Centro de Control",
+    "setPasswordTitle": "Establecer contraseña",
+    "setPasswordBtn": "Establecer contraseña",
+    "passwordSetToast": "¡Contraseña establecida correctamente!"
   }
 }

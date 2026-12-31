@@ -8722,11 +8722,12 @@ int kuku_macos_update_virtual_display_hidpi(
         uint32_t expectH = (useHiDpi && (w * 2 > effectiveMaxW || h * 2 > effectiveMaxH) && (w / 2) >= 800 && (h / 2) >= 600)
             ? ((h / 2) & ~1u)
             : h;
+        BOOL expectHiDpi = (useHiDpi && expectW * 2 <= effectiveMaxW && expectH * 2 <= effectiveMaxH) ? YES : NO;
         // Let WindowServer commit the newly submitted CGVirtualDisplaySettings before polling.
         struct timespec initWait = { 0, 40 * 1000 * 1000 };
         nanosleep(&initWait, NULL);
+        BOOL exactMatched = NO;
         for (int iter = 0; iter < 32; iter++) {
-            BOOL anyMatchingDpi = NO;
             BOOL anyHiDpi = NO;
             BOOL exactTargetReady = NO;
             BOOL tableChanged = (prevModeCount == 0);
@@ -8747,11 +8748,8 @@ int kuku_macos_update_virtual_display_hidpi(
                     if (modeIsHiDpi) {
                         anyHiDpi = YES;
                     }
-                    if (modeIsHiDpi == useHiDpi) {
-                        anyMatchingDpi = YES;
-                        if (lw == (size_t)expectW && lh == (size_t)expectH) {
-                            exactTargetReady = YES;
-                        }
+                    if (modeIsHiDpi == expectHiDpi && lw == (size_t)expectW && lh == (size_t)expectH) {
+                        exactTargetReady = YES;
                     }
                 }
                 CFRelease(arr);
@@ -8769,24 +8767,24 @@ int kuku_macos_update_virtual_display_hidpi(
                     if (modeIsHiDpi) {
                         anyHiDpi = YES;
                     }
-                    if (modeIsHiDpi == useHiDpi) {
-                        anyMatchingDpi = YES;
-                        if (cgsModes[i].width == expectW && cgsModes[i].height == expectH) {
-                            exactTargetReady = YES;
-                        }
+                    if (modeIsHiDpi == expectHiDpi && cgsModes[i].width == expectW && cgsModes[i].height == expectH) {
+                        exactTargetReady = YES;
                     }
                 }
                 if (cgsCount != prevModeCount || curHash != prevTableHash) {
                     tableChanged = YES;
                 }
             }
-            BOOL ready = useHiDpi
-                ? ((tableChanged && exactTargetReady) || (iter >= 16 && anyMatchingDpi))
-                : ((tableChanged && exactTargetReady) || (iter >= 16 && anyMatchingDpi && !anyHiDpi));
+            // Issue #137: never falsely succeed on stale same-DPI modes when the
+            // requested target resolution has not actually been published by WindowServer yet.
+            BOOL ready = expectHiDpi
+                ? (exactTargetReady && (tableChanged || iter >= 4))
+                : (exactTargetReady && (tableChanged || iter >= 4) && (!anyHiDpi || iter >= 8));
             if (ready) {
+                exactMatched = YES;
                 break;
             }
-            if (!tableChanged && (iter == 6 || iter == 14)) {
+            if ((!tableChanged || !exactTargetReady) && (iter == 6 || iter == 14 || iter == 22)) {
                 CGDisplayConfigRef flushCfg2 = NULL;
                 if (CGBeginDisplayConfiguration(&flushCfg2) == kCGErrorSuccess && flushCfg2) {
                     (void)CGCompleteDisplayConfiguration(flushCfg2, kCGConfigureForAppOnly);
@@ -8795,7 +8793,7 @@ int kuku_macos_update_virtual_display_hidpi(
             struct timespec ts = { 0, 25 * 1000 * 1000 };
             nanosleep(&ts, NULL);
         }
-        return 0;
+        return exactMatched ? 0 : -3;
     }
     return -2;
     }
@@ -8856,6 +8854,7 @@ int kuku_macos_force_virtual_display_mode(
     uint32_t expectH = (useHiDpi && (w * 2 > effectiveMaxW || h * 2 > effectiveMaxH) && (w / 2) >= 800 && (h / 2) >= 600)
         ? ((h / 2) & ~1u)
         : h;
+    BOOL expectHiDpi = (useHiDpi && expectW * 2 <= effectiveMaxW && expectH * 2 <= effectiveMaxH) ? YES : NO;
     BOOL matched = NO;
     for (int iter = 0; iter < 16; iter++) {
         BOOL haveCur = NO;
@@ -8878,11 +8877,11 @@ int kuku_macos_force_virtual_display_mode(
                 haveCur = YES;
             }
         }
-        if (haveCur && lw == expectW && lh == expectH && (!useHiDpi || modeIsHiDpi == useHiDpi)) {
+        if (haveCur && lw == expectW && lh == expectH && modeIsHiDpi == expectHiDpi) {
             matched = YES;
             break;
         }
-        if (iter == 2) {
+        if (iter == 2 || iter == 8) {
             // On macOS, `applySettings:` alone does not switch between same-aspect-ratio modes
             // (e.g. 1920x1080 -> 2560x1440); apply the exact live SkyLight mode number explicitly.
             KukuMacDisplayModeInfo cgsModes[256];
@@ -8890,21 +8889,23 @@ int kuku_macos_force_virtual_display_mode(
             int32_t bestNum = -1;
             for (int i = 0; i < cgsCount; i++) {
                 BOOL mHi = (cgsModes[i].pixel_width > cgsModes[i].width) ? YES : NO;
-                if (cgsModes[i].width == expectW && cgsModes[i].height == expectH && mHi == useHiDpi) {
+                if (cgsModes[i].width == expectW && cgsModes[i].height == expectH && mHi == expectHiDpi) {
                     bestNum = cgsModes[i].mode_number;
                     break;
                 }
             }
             if (bestNum >= 0) {
-                (void)kuku_macos_cgs_set_display_mode(displayId, bestNum, kCGConfigureForAppOnly);
+                uint32_t cfgOpt = (iter == 2) ? kCGConfigureForAppOnly : kCGConfigureForSession;
+                (void)kuku_macos_cgs_set_display_mode(displayId, bestNum, cfgOpt);
             }
         }
         struct timespec ts = { 0, 25 * 1000 * 1000 };
         nanosleep(&ts, NULL);
     }
-    if (matched) {
-        kuku_macos_capture_notify_display_resized(displayId);
+    if (!matched) {
+        return -3;
     }
+    kuku_macos_capture_notify_display_resized(displayId);
     return 0;
     }
 }

@@ -4029,7 +4029,10 @@
     "errChannelFailed": "SSH 終端機通道或 PTY 工作階段開啟失敗，請確認伺服器端允許互動式 Shell。",
     "errConfigInvalid": "SSH 備援設定存在無效欄位，請檢查主機、連線埠、使用者名稱及憑據。",
     "errSyncInitRequired": "請先建立雲同步加密密碼片語以初始化帳號級 E2EE 加密同步庫。",
-    "errSyncUnlockRequired": "請先解鎖雲端 E2EE 加密同步庫以讀取該裝置的 SSH 備援設定。"
+    "errSyncUnlockRequired": "請先解鎖雲端 E2EE 加密同步庫以讀取該裝置的 SSH 備援設定。",
+    "errSyncVaultDecryptFailed": "雲端加密同步庫解密失敗（金鑰不符或同步版本不一致），請重新輸入雲同步密碼片語解鎖後重試。",
+    "errSyncVaultCorrupted": "雲端加密同步庫資料校驗失敗，請重試同步或重新解鎖雲端加密同步庫。",
+    "errSyncVaultEncryptFailed": "雲端加密同步庫加密失敗，請重新解鎖雲端加密同步庫後重試。"
   },
   "endpointSwitch": {
     "label": "連線位址",
@@ -4737,5 +4740,39 @@
     "queueBatchMeta": "{hosts} 台裝置 · 失敗 {failed} · 略過 {skipped}",
     "queueCancelBtn": "取消剩餘",
     "queueRetryBtn": "重試失敗"
+  },
+  "accountEmail": {
+    "relayBadge": "OAuth 臨時信箱",
+    "bindBtn": "綁定信箱",
+    "changeBtn": "修改信箱",
+    "relayHint": "目前為 OAuth 臨時信箱。綁定常用信箱並設定登入密碼後，無需代理即可直接透過信箱登入，同時保留原有第三方帳號綁定。",
+    "bindModalTitle": "綁定常用信箱",
+    "changeModalTitle": "修改登入信箱",
+    "currentEmailLabel": "目前信箱",
+    "newEmailLabel": "新信箱地址",
+    "newEmailPlaceholder": "輸入要綁定的常用信箱",
+    "sendCodeBtn": "傳送驗證碼",
+    "codeLabel": "信箱驗證碼",
+    "codePlaceholder": "輸入 6 位數字驗證碼",
+    "currentPasswordLabel": "目前登入密碼",
+    "currentPasswordPlaceholder": "輸入目前登入密碼以驗證身分",
+    "setPasswordOptionalLabel": "同時設定登入密碼（選填，至少 6 位）",
+    "setPasswordOptionalPlaceholder": "留空則暫不設定密碼",
+    "totpLabel": "驗證器 2FA 驗證碼",
+    "totpPlaceholder": "輸入 6 位動態驗證碼",
+    "confirmBindBtn": "確認綁定信箱",
+    "confirmChangeBtn": "確認修改信箱",
+    "codeSentToast": "驗證碼已傳送至新信箱，請注意查收。",
+    "otpNotRequiredHint": "目前伺服器未強制要求信箱驗證碼，可直接送出。",
+    "bindSuccessToast": "信箱綁定成功！現在可以使用該信箱直接登入。",
+    "changeSuccessToast": "信箱修改成功！",
+    "passwordMinLenError": "登入密碼至少需要 6 個字元",
+    "totpRequiredError": "請輸入 6 位驗證器動態驗證碼",
+    "legacyCoreFallbackDesc": "目前用戶端核心版本暫不支援應用程式內修改信箱，請點擊下方按鈕前往瀏覽器主控台個人中心完成綁定。",
+    "legacyCoreFallbackToast": "目前核心版本暫不支援應用程式內綁定信箱，已為您開啟瀏覽器主控台。",
+    "openControlCenterBtn": "在瀏覽器中開啟主控台",
+    "setPasswordTitle": "設定登入密碼",
+    "setPasswordBtn": "設定登入密碼",
+    "passwordSetToast": "登入密碼設定成功！"
   }
 }

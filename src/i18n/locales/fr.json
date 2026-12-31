@@ -4029,7 +4029,10 @@
     "errChannelFailed": "Échec d’ouverture du shell SSH.",
     "errConfigInvalid": "Configuration SSH invalide.",
     "errSyncInitRequired": "Initialisez d’abord la phrase secrète cloud.",
-    "errSyncUnlockRequired": "Déverrouillez le coffre E2EE pour accéder à SSH."
+    "errSyncUnlockRequired": "Déverrouillez le coffre E2EE pour accéder à SSH.",
+    "errSyncVaultDecryptFailed": "Échec du déchiffrement du coffre de synchronisation chiffré dans le cloud (clé ou révision de synchronisation non concordante). Veuillez saisir à nouveau votre phrase secrète de synchronisation pour le déverrouiller et réessayer.",
+    "errSyncVaultCorrupted": "La vérification d’intégrité du coffre de synchronisation chiffré dans le cloud a échoué. Veuillez relancer la synchronisation ou déverrouiller à nouveau le coffre.",
+    "errSyncVaultEncryptFailed": "Échec du chiffrement du coffre de synchronisation dans le cloud. Veuillez déverrouiller à nouveau le coffre et réessayer."
   },
   "endpointSwitch": {
     "label": "Adresse de connexion",
@@ -4737,5 +4740,39 @@
     "queueBatchMeta": "{hosts} hôtes · {failed} échecs · {skipped} ignorés",
     "queueCancelBtn": "Annuler",
     "queueRetryBtn": "Réessayer"
+  },
+  "accountEmail": {
+    "relayBadge": "E-mail relais OAuth",
+    "bindBtn": "Lier un e-mail",
+    "changeBtn": "Modifier l'e-mail",
+    "relayHint": "Vous utilisez un e-mail relais OAuth. Liez une véritable adresse e-mail et définissez un mot de passe pour vous connecter directement sans proxy/VPN tout en conservant votre liaison OAuth.",
+    "bindModalTitle": "Lier une adresse e-mail",
+    "changeModalTitle": "Modifier l'adresse e-mail",
+    "currentEmailLabel": "E-mail actuel",
+    "newEmailLabel": "Nouvelle adresse e-mail",
+    "newEmailPlaceholder": "Saisissez votre adresse e-mail",
+    "sendCodeBtn": "Envoyer le code",
+    "codeLabel": "Code de vérification e-mail",
+    "codePlaceholder": "Code à 6 chiffres",
+    "currentPasswordLabel": "Mot de passe actuel",
+    "currentPasswordPlaceholder": "Saisissez votre mot de passe actuel",
+    "setPasswordOptionalLabel": "Définir aussi un mot de passe (facultatif, 6 car. min.)",
+    "setPasswordOptionalPlaceholder": "Laissez vide pour ignorer pour l'instant",
+    "totpLabel": "Code 2FA d'authentificateur",
+    "totpPlaceholder": "Code d'authentificateur à 6 chiffres",
+    "confirmBindBtn": "Confirmer et lier l'e-mail",
+    "confirmChangeBtn": "Confirmer le changement",
+    "codeSentToast": "Code de vérification envoyé à votre nouvelle adresse e-mail.",
+    "otpNotRequiredHint": "Aucun code e-mail n'est requis par le serveur ; vous pouvez valider directement.",
+    "bindSuccessToast": "E-mail lié avec succès ! Vous pouvez désormais vous connecter directement avec cet e-mail.",
+    "changeSuccessToast": "Adresse e-mail mise à jour avec succès !",
+    "passwordMinLenError": "Le mot de passe doit contenir au moins 6 caractères",
+    "totpRequiredError": "Veuillez saisir le code d'authentificateur à 6 chiffres",
+    "legacyCoreFallbackDesc": "Cette version du noyau client ne prend pas encore en charge le changement d'e-mail intégré. Ouvrez le centre de contrôle dans votre navigateur.",
+    "legacyCoreFallbackToast": "Un noyau plus récent est requis pour modifier l'e-mail dans l'application. Ouverture du centre de contrôle.",
+    "openControlCenterBtn": "Ouvrir le centre de contrôle",
+    "setPasswordTitle": "Définir un mot de passe",
+    "setPasswordBtn": "Définir le mot de passe",
+    "passwordSetToast": "Mot de passe défini avec succès !"
   }
 }

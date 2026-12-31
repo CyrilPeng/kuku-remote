@@ -33,7 +33,7 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { getCurrentWindow, ProgressBarStatus } from "@tauri-apps/api/window";
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type SetStateAction } from "react";
 import {
   MobileMouseGestures,
   encodeWheelGesturePhaseFlags,
@@ -118,11 +118,14 @@ import {
   HardwareH264StreamDecoder,
   type H264CodecSupport,
   isLegacyIosWebKitUa,
+  LEGACY_IOS_DIRECT_TIMER_INTERVAL_MS,
+  LEGACY_IOS_DIRECT_TIMER_LATCH_MS,
   LEGACY_IOS_RAF_WATCHDOG_MS,
   LIVE_H264_PACKET_MAGIC,
   probeWebCodecsH264,
   resolveDecoderHardwareAcceleration,
   shouldEscapeWedgedRafDraw,
+  shouldUseIosLegacyDirectTimer,
 } from "./utils/h264Decoder";
 import {
   EXT_ID_GFX_CURSOR_BITMAP_V1,
@@ -209,6 +212,10 @@ import { DesktopSplitHome } from "./components/DesktopSplitHome";
 import { shouldExitWallFullscreenOnEscape } from "./utils/workspaceSidebarState";
 import { getSavedDisplaySystemScale } from "./utils/displaySystemScalePolicy";
 import {
+  getSavedDisplayResolutionPolicy,
+  shouldAutoApplyPolicyOnConnect,
+} from "./utils/displayResolutionPolicy";
+import {
   loadScreenWallConfig,
   reconcileConnectedWallTargets,
   saveScreenWallConfig,
@@ -249,10 +256,11 @@ import {
   type SettingsMenuSection,
 } from "./components/SettingsCenterView";
 import { TransferToolsView } from "./components/TransferToolsView";
-import type {
-  PortMappingDeviceOption,
-  PortMappingPrefillRequest,
-  PortMappingUpsertInput,
+import {
+  isOAuthRelayEmail,
+  type PortMappingDeviceOption,
+  type PortMappingPrefillRequest,
+  type PortMappingUpsertInput,
 } from "./types/remote";
 import { PluginSlotErrorBoundary } from "./plugins/PluginSlotHost";
 import {
@@ -666,16 +674,55 @@ function computeCodecSubscriptionFlags(
   return { preferH264: canH264, preferHevc: canHevc, preferAv1: canAv1, preferVp9: canVp9, preferredCodec: "auto" };
 }
 
+const ACCOUNT_CONTROL_CENTER_URL = "https://control-remote.kukuvm.com/#/me/center";
+
+let iosWebcontentCrashCountCache = 0;
+
+function sanitizeDecoderModeForPlatform(
+  mode: VideoDecoderMode,
+  hostId?: string | null,
+  persistIfChanged = false
+): VideoDecoderMode {
+  if (mode === "software" && isLegacyIosWebKitUa()) {
+    if (persistIfChanged) {
+      saveVideoDecoderMode("auto", hostId ?? null);
+    }
+    return "auto";
+  }
+  return mode;
+}
+
+function isUnknownTauriCommandError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes("command") &&
+    (lower.includes("not found") ||
+      lower.includes("unknown") ||
+      lower.includes("unregistered") ||
+      lower.includes("not implemented"))
+  );
+}
+
 function resolveRequestedStreamFps(params: {
   rawDesiredFps: number;
   autoFpsActive: boolean;
   dataSaver: boolean;
   transportKind?: TransportPathKind | string | null;
   rttMs?: number | null;
+  iosLegacyCrashCount?: number;
 }): number {
   const { rawDesiredFps, autoFpsActive, dataSaver, transportKind, rttMs } = params;
+  const legacyIos = isLegacyIosWebKitUa();
+  const crashCount = params.iosLegacyCrashCount ?? iosWebcontentCrashCountCache;
+  if (legacyIos && crashCount >= 1) {
+    return Math.min(rawDesiredFps, 30);
+  }
   if (!autoFpsActive) {
     return rawDesiredFps;
+  }
+  if (legacyIos) {
+    return Math.min(rawDesiredFps, 30);
   }
   if (dataSaver) {
     return Math.min(rawDesiredFps, 30);
@@ -1266,8 +1313,23 @@ export default function App() {
   );
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [accountManageOpen, setAccountManageOpen] = useState(false);
+  const [emailBindModalOpen, setEmailBindModalOpen] = useState(false);
+  const [emailBindNewEmail, setEmailBindNewEmail] = useState("");
+  const [emailBindCode, setEmailBindCode] = useState("");
+  const [emailBindCooldown, setEmailBindCooldown] = useState(0);
+  const [emailBindSendingCode, setEmailBindSendingCode] = useState(false);
+  const [emailBindSubmitting, setEmailBindSubmitting] = useState(false);
+  const [emailBindCurrentPwd, setEmailBindCurrentPwd] = useState("");
+  const [emailBindSetPwd, setEmailBindSetPwd] = useState("");
+  const [emailBindTotpCode, setEmailBindTotpCode] = useState("");
+  const [emailBindLegacyCoreFallback, setEmailBindLegacyCoreFallback] = useState(false);
+  const [accountHasPassword, setAccountHasPassword] = useState(true);
+  const [accountTotpEnabled, setAccountTotpEnabled] = useState(false);
+  const [accountEmailOtpRequired, setAccountEmailOtpRequired] = useState(true);
+  const [oauthRefreshNonce, setOauthRefreshNonce] = useState(0);
   const accountModalBackdropProps = useBackdropClose(() => setAccountModalOpen(false));
   const accountManageBackdropProps = useBackdropClose(() => setAccountManageOpen(false));
+  const emailBindBackdropProps = useBackdropClose(() => setEmailBindModalOpen(false));
   const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
   const [localAvatar, setLocalAvatar] = useState<string>(() => loadLocalAvatar());
   const [authMode, setAuthMode] = useState<"qr" | "login" | "register">(() =>
@@ -1630,6 +1692,41 @@ export default function App() {
   const [fitWindowMap, setFitWindowMap] = useState<Record<string, boolean>>({});
   const fitWindowMapRef = useRef<Record<string, boolean>>(fitWindowMap);
   fitWindowMapRef.current = fitWindowMap;
+  const handleChangeFitWindowMap = useCallback(
+    (updater: SetStateAction<Record<string, boolean>>) => {
+      const next =
+        typeof updater === "function" ? updater(fitWindowMapRef.current) : updater;
+      fitWindowMapRef.current = next;
+      setFitWindowMap(next);
+    },
+    []
+  );
+  const hasPendingFitWindowOnConnect = useCallback(
+    (hostId: string | null | undefined, targetId?: string | null): boolean => {
+      if (!hostId || isMobileClient()) return false;
+      const tid = (targetId ?? "").trim();
+      if (tid === "all" || tid.toLowerCase() === "desktop-all") return false;
+      const hostObj = hostsLatestRef.current.find((h) => h.host_id === hostId);
+      const targetObj = tid
+        ? hostObj?.targets.find((tg) => tg.id === tid)
+        : hostObj?.targets.find((tg) => Boolean(tg.capabilities.desktop));
+      if (targetObj && !targetObj.capabilities.desktop) return false;
+      const effectiveTargetId = tid || targetObj?.id || "display-0";
+      const policy = getSavedDisplayResolutionPolicy(hostId, effectiveTargetId);
+      if (policy && shouldAutoApplyPolicyOnConnect(policy) && policy.kind === "fit_window") {
+        return true;
+      }
+      if (!policy && stageShortcutPrefsRef.current.defaultFitWindowResolutionOnConnect) {
+        const isVirtual = Boolean(targetObj?.capabilities.desktop?.is_virtual);
+        const savedScale = getSavedDisplaySystemScale(hostId, effectiveTargetId, isVirtual);
+        if (!savedScale?.applyOnConnect) {
+          return true;
+        }
+      }
+      return false;
+    },
+    []
+  );
   const lastZoomKeyframeReqAtRef = useRef<number>(0);
   const stageMetricsRef = useRef<StageViewportMetrics | null>(null);
   const minimapCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -1713,10 +1810,12 @@ export default function App() {
   const preferredCodecRef = useRef<PreferredVideoCodec>(preferredCodec);
   preferredCodecRef.current = preferredCodec;
   const [videoDecoderMode, setVideoDecoderMode] = useState<VideoDecoderMode>(
-    () => initialStageDisplayPrefs.decoderMode
+    () => sanitizeDecoderModeForPlatform(initialStageDisplayPrefs.decoderMode, null, true)
   );
   const videoDecoderModeRef = useRef<VideoDecoderMode>(videoDecoderMode);
   videoDecoderModeRef.current = videoDecoderMode;
+  const iosWebcontentCrashCountRef = useRef<number>(iosWebcontentCrashCountCache);
+  const iosCrashBreakerLoggedCountRef = useRef<number>(0);
   const [localCodecSupport, setLocalCodecSupport] = useState<H264CodecSupport | null>(null);
   const [liveYuv444, setLiveYuv444] = useState<boolean>(false);
   const [hybridGfxEnabled, setHybridGfxEnabled] = useState<boolean>(() => {
@@ -3428,20 +3527,30 @@ export default function App() {
         setStageShortcutPrefs(loadStageShortcutPreferences());
       } else if (ev.key === STAGE_DISPLAY_PREFS_STORAGE_KEY) {
         const nextDisplayPrefs = resolveInitialStageDisplayPrefs(activeHostIdRef.current);
+        const sanitizedMode = sanitizeDecoderModeForPlatform(
+          nextDisplayPrefs.decoderMode,
+          activeHostIdRef.current,
+          true
+        );
         setDataSaver(nextDisplayPrefs.dataSaver);
         setPreferredCodec(nextDisplayPrefs.preferredCodec);
-        videoDecoderModeRef.current = nextDisplayPrefs.decoderMode;
-        setVideoDecoderMode(nextDisplayPrefs.decoderMode);
+        videoDecoderModeRef.current = sanitizedMode;
+        setVideoDecoderMode(sanitizedMode);
       } else if (ev.key === STAGE_PRIVACY_PREFS_STORAGE_KEY) {
         setHostPrivacyPrefsMap(loadHostPrivacyPreferencesMap());
       }
       if (!ev.key) {
         setHostPrivacyPrefsMap(loadHostPrivacyPreferencesMap());
         const nextDisplayPrefs = resolveInitialStageDisplayPrefs(activeHostIdRef.current);
+        const sanitizedMode = sanitizeDecoderModeForPlatform(
+          nextDisplayPrefs.decoderMode,
+          activeHostIdRef.current,
+          true
+        );
         setDataSaver(nextDisplayPrefs.dataSaver);
         setPreferredCodec(nextDisplayPrefs.preferredCodec);
-        videoDecoderModeRef.current = nextDisplayPrefs.decoderMode;
-        setVideoDecoderMode(nextDisplayPrefs.decoderMode);
+        videoDecoderModeRef.current = sanitizedMode;
+        setVideoDecoderMode(sanitizedMode);
       }
     };
     const onThemeV2Sync = () => {
@@ -3460,14 +3569,23 @@ export default function App() {
       const curHostId = activeHostIdRef.current;
       if (!detail || typeof detail.prefs?.dataSaver !== "boolean") {
         const nextDisplayPrefs = resolveInitialStageDisplayPrefs(curHostId);
+        const sanitizedMode = sanitizeDecoderModeForPlatform(
+          nextDisplayPrefs.decoderMode,
+          curHostId,
+          true
+        );
         setDataSaver(nextDisplayPrefs.dataSaver);
         setPreferredCodec(nextDisplayPrefs.preferredCodec);
-        videoDecoderModeRef.current = nextDisplayPrefs.decoderMode;
-        setVideoDecoderMode(nextDisplayPrefs.decoderMode);
+        videoDecoderModeRef.current = sanitizedMode;
+        setVideoDecoderMode(sanitizedMode);
         return;
       }
       if (detail.hostId && detail.hostId === curHostId) {
-        const nextMode = detail.prefs.decoderMode ?? loadVideoDecoderMode(curHostId);
+        const nextMode = sanitizeDecoderModeForPlatform(
+          detail.prefs.decoderMode ?? loadVideoDecoderMode(curHostId),
+          curHostId,
+          true
+        );
         setDataSaver(detail.prefs.dataSaver);
         setPreferredCodec(detail.prefs.preferredCodec ?? loadPreferredCodec(curHostId));
         videoDecoderModeRef.current = nextMode;
@@ -3475,7 +3593,11 @@ export default function App() {
       } else if (!detail.hostId) {
         const store = loadStageDisplayPreferencesStore();
         if (!curHostId || !store.byHost[curHostId]) {
-          const nextMode = detail.prefs.decoderMode ?? loadVideoDecoderMode(curHostId);
+          const nextMode = sanitizeDecoderModeForPlatform(
+            detail.prefs.decoderMode ?? loadVideoDecoderMode(curHostId),
+            curHostId,
+            true
+          );
           setDataSaver(detail.prefs.dataSaver);
           setPreferredCodec(detail.prefs.preferredCodec ?? loadPreferredCodec(curHostId));
           videoDecoderModeRef.current = nextMode;
@@ -3734,11 +3856,75 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!accountModalOpen && !pinPrompt && !addDeviceModalOpen && !accountManageOpen) return;
+    if (emailBindCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setEmailBindCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [emailBindCooldown]);
+
+  const refreshAccountSecurityMeta = useCallback(() => {
+    if (!CLOUD_COMPILED_IN) return;
+    void remoteApi
+      .listMyOAuthIdentities()
+      .then((snap) => {
+        if (!snap) return;
+        setAccountHasPassword(Boolean(snap.has_password));
+        if (typeof snap.email_otp_required === "boolean") {
+          setAccountEmailOtpRequired(snap.email_otp_required);
+        }
+        if (typeof snap.totp_enabled === "boolean") {
+          setAccountTotpEnabled(snap.totp_enabled);
+        } else {
+          void remoteApi
+            .totp2faStatus()
+            .then((st) => setAccountTotpEnabled(Boolean(st?.totp_enabled)))
+            .catch(() => {});
+        }
+      })
+      .catch(() => {
+        void remoteApi
+          .totp2faStatus()
+          .then((st) => setAccountTotpEnabled(Boolean(st?.totp_enabled)))
+          .catch(() => {});
+      });
+  }, []);
+
+  const openEmailBindModal = useCallback(
+    (prefill?: {
+      hasPassword?: boolean;
+      totpEnabled?: boolean;
+      isRelayEmail?: boolean;
+      emailOtpRequired?: boolean;
+    }) => {
+      setEmailBindNewEmail("");
+      setEmailBindCode("");
+      setEmailBindCurrentPwd("");
+      setEmailBindSetPwd("");
+      setEmailBindTotpCode("");
+      setEmailBindLegacyCoreFallback(false);
+      if (typeof prefill?.hasPassword === "boolean") {
+        setAccountHasPassword(prefill.hasPassword);
+      }
+      if (typeof prefill?.totpEnabled === "boolean") {
+        setAccountTotpEnabled(prefill.totpEnabled);
+      }
+      if (typeof prefill?.emailOtpRequired === "boolean") {
+        setAccountEmailOtpRequired(prefill.emailOtpRequired);
+      }
+      setEmailBindModalOpen(true);
+      refreshAccountSecurityMeta();
+    },
+    [refreshAccountSecurityMeta]
+  );
+
+  useEffect(() => {
+    if (!accountModalOpen && !pinPrompt && !addDeviceModalOpen && !accountManageOpen && !emailBindModalOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setAccountModalOpen(false);
         setAccountManageOpen(false);
+        setEmailBindModalOpen(false);
         setAddDeviceModalOpen(false);
         setSelfAccountAck(false);
         if (pinPromptRef.current && !pinPromptSubmitting) {
@@ -3748,7 +3934,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [accountModalOpen, accountManageOpen, addDeviceModalOpen, pinPrompt, pinPromptSubmitting, handleCancelPinPrompt]);
+  }, [accountModalOpen, accountManageOpen, emailBindModalOpen, addDeviceModalOpen, pinPrompt, pinPromptSubmitting, handleCancelPinPrompt]);
 
   const showStageHudToast = useCallback((msg: string, durationMs = 650) => {
     if (stageHudToastTimerRef.current) {
@@ -3923,6 +4109,10 @@ export default function App() {
     if (accountModalOpen) {
       setAccountModalOpen(false);
       setSelfAccountAck(false);
+      return "handled";
+    }
+    if (emailBindModalOpen) {
+      setEmailBindModalOpen(false);
       return "handled";
     }
     if (accountManageOpen) {
@@ -5868,6 +6058,34 @@ export default function App() {
     void refreshHosts();
     void remoteApi.getBuildFlavorInfo().then(setFlavorInfo).catch(() => {});
     void remoteApi.getRemoteFrameWsPort().catch(() => {});
+    if (isLegacyIosWebKitUa()) {
+      const fetchCrashCount = (
+        remoteApi as { getIosWebcontentCrashCount?: () => Promise<number> }
+      ).getIosWebcontentCrashCount;
+      if (typeof fetchCrashCount === "function") {
+        void fetchCrashCount()
+          .then((count) => {
+            const safeCount =
+              typeof count === "number" && Number.isFinite(count) && count > 0
+                ? Math.floor(count)
+                : 0;
+            iosWebcontentCrashCountCache = Math.max(iosWebcontentCrashCountCache, safeCount);
+            iosWebcontentCrashCountRef.current = iosWebcontentCrashCountCache;
+            if (safeCount >= 2) {
+              h264RuntimeFailedRef.current = true;
+              if (iosCrashBreakerLoggedCountRef.current < safeCount) {
+                iosCrashBreakerLoggedCountRef.current = safeCount;
+                logDiag(
+                  "warn",
+                  "video.decoder",
+                  `iOS < 17 WebContent crash breaker active (crashes=${safeCount}) -> forcing 720p safe mode`
+                );
+              }
+            }
+          })
+          .catch(() => {});
+      }
+    }
     if (isStandaloneSession) {
       void remoteApi
         .getAccountSession()
@@ -12940,7 +13158,8 @@ export default function App() {
         savedDisplayPrefs.scaleMode,
         fitWindowMapRef.current,
         activeHostId,
-        activeTargetId
+        activeTargetId,
+        hasPendingFitWindowOnConnect(activeHostId, activeTargetId)
       );
       const nextViewportState: StageViewportState = {
         scaleMode: effectiveScaleMode,
@@ -12974,19 +13193,32 @@ export default function App() {
               savedDisplayPrefs.customPhysicalScale >= 0.75));
         const curTransport =
           liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind;
+        const legacyIosCrashClamp =
+          isLegacyIosWebKitUa() && iosWebcontentCrashCountRef.current >= 1 ? 720 : null;
+        if (legacyIosCrashClamp !== null) {
+          const prevCap = hwDecodeMaxHeightCapRef.current[activeHostId] ?? null;
+          if (prevCap == null || prevCap > legacyIosCrashClamp) {
+            hwDecodeMaxHeightCapRef.current[activeHostId] = legacyIosCrashClamp;
+          }
+        }
         latestQualityWireOptionsRef.current = {
           ...latestQualityWireOptionsRef.current,
           forceNative1To1: savedForce1To1,
           isRelay: isRelayTransportKind(curTransport),
           isSelfHostedRelay: curTransport === "self_hosted_relay",
           isMobile: isNativeMobilePlatform(),
-          hwDecodeMaxHeightCapPx: null,
+          hwDecodeMaxHeightCapPx: legacyIosCrashClamp,
           dataSaver: savedDisplayPrefs.dataSaver,
           minAutoShortPx: 0,
           stageViewportShortPx: 0,
           stageViewportLongPx: 0,
           yuv444: savedDisplayPrefs.preferYuv444,
         };
+        const sanitizedDecoderMode = sanitizeDecoderModeForPlatform(
+          savedDisplayPrefs.decoderMode,
+          activeHostId,
+          true
+        );
         setQualityPreset(savedDisplayPrefs.qualityPreset);
         setTargetStreamFps(isDynFps ? null : savedDisplayPrefs.userStreamFps);
         setCustomBitrateMbps(savedDisplayPrefs.customBitrateMbps);
@@ -12994,8 +13226,8 @@ export default function App() {
         setDataSaver(savedDisplayPrefs.dataSaver);
         preferredCodecRef.current = savedDisplayPrefs.preferredCodec;
         setPreferredCodec(savedDisplayPrefs.preferredCodec);
-        videoDecoderModeRef.current = savedDisplayPrefs.decoderMode;
-        setVideoDecoderMode(savedDisplayPrefs.decoderMode);
+        videoDecoderModeRef.current = sanitizedDecoderMode;
+        setVideoDecoderMode(sanitizedDecoderMode);
         setLiveYuv444(false);
       }
       setStageStreamHint({
@@ -13058,11 +13290,19 @@ export default function App() {
     let rafId = 0;
     const isIosLegacyRaf = isLegacyIosWebKitUa();
     let iosRafWatchdogTimer = 0;
+    let iosLegacyDirectTimer = 0;
+    let iosLegacyDirectTimerUntilMs = 0;
     let lastFgRafStallLogAt = 0;
     const clearIosRafWatchdog = () => {
       if (iosRafWatchdogTimer) {
         window.clearTimeout(iosRafWatchdogTimer);
         iosRafWatchdogTimer = 0;
+      }
+    };
+    const clearIosLegacyDirectTimer = () => {
+      if (iosLegacyDirectTimer) {
+        window.clearTimeout(iosLegacyDirectTimer);
+        iosLegacyDirectTimer = 0;
       }
     };
     let pollTimer: number | null = null;
@@ -13503,6 +13743,7 @@ export default function App() {
     const drawLatest = () => {
       rafId = 0;
       clearIosRafWatchdog();
+      clearIosLegacyDirectTimer();
       drawScheduled = false;
       drawScheduledAt = 0;
       if (cancelled) return;
@@ -13664,6 +13905,15 @@ export default function App() {
     const armScheduledDrawRaf = (nowMs: number) => {
       drawScheduled = true;
       drawScheduledAt = nowMs;
+      if (shouldUseIosLegacyDirectTimer(isIosLegacyRaf, iosLegacyDirectTimerUntilMs, nowMs)) {
+        clearIosRafWatchdog();
+        clearIosLegacyDirectTimer();
+        iosLegacyDirectTimer = window.setTimeout(() => {
+          iosLegacyDirectTimer = 0;
+          drawLatest();
+        }, LEGACY_IOS_DIRECT_TIMER_INTERVAL_MS);
+        return;
+      }
       rafId = window.requestAnimationFrame(drawLatest);
       if (isIosLegacyRaf) {
         clearIosRafWatchdog();
@@ -13672,12 +13922,13 @@ export default function App() {
           if (cancelled || !drawScheduled) return;
           const nowWd = performance.now();
           const stalledMs = Math.round(nowWd - drawScheduledAt);
+          iosLegacyDirectTimerUntilMs = nowWd + LEGACY_IOS_DIRECT_TIMER_LATCH_MS;
           if (nowWd - lastFgRafStallLogAt >= 10000) {
             lastFgRafStallLogAt = nowWd;
             logDiag(
               "warn",
               "video.render",
-              `iOS legacy rAF watchdog fired after ${stalledMs}ms; cancelling wedged rAF and forcing drawLatest()`
+              `iOS legacy rAF watchdog fired after ${stalledMs}ms; cancelling wedged rAF, latching 16ms direct timer mode, and forcing drawLatest()`
             );
           }
           if (rafId) {
@@ -13716,8 +13967,12 @@ export default function App() {
             rafId = 0;
           }
           clearIosRafWatchdog();
+          clearIosLegacyDirectTimer();
           drawScheduled = false;
           drawScheduledAt = 0;
+          if (escapeKind === "foreground" && isIosLegacyRaf) {
+            iosLegacyDirectTimerUntilMs = nowDraw + LEGACY_IOS_DIRECT_TIMER_LATCH_MS;
+          }
           if (escapeKind === "foreground" && nowDraw - lastFgRafStallLogAt >= 10000) {
             lastFgRafStallLogAt = nowDraw;
             logDiag(
@@ -14306,49 +14561,113 @@ export default function App() {
     let codecProbePending = h264CodecRef.current === null;
     const preProbeH264Queue: ArrayBuffer[] = [];
 
-    if (h264CodecRef.current !== null) {
-      const support = h264CodecRef.current;
+    const applyIosLegacyCrashBreakerOnConnect = (rawCrashCount: number) => {
+      const safeCount =
+        typeof rawCrashCount === "number" && Number.isFinite(rawCrashCount) && rawCrashCount > 0
+          ? Math.floor(rawCrashCount)
+          : 0;
+      iosWebcontentCrashCountCache = Math.max(iosWebcontentCrashCountCache, safeCount);
+      iosWebcontentCrashCountRef.current = iosWebcontentCrashCountCache;
+      if (!isIosLegacyRaf) return;
+      const effectiveCrashes = iosWebcontentCrashCountRef.current;
+      if (effectiveCrashes >= 1) {
+        const prevCap = hwDecodeMaxHeightCapRef.current[activeHostId] ?? null;
+        if (prevCap == null || prevCap > 720) {
+          hwDecodeMaxHeightCapRef.current[activeHostId] = 720;
+        }
+        latestQualityWireOptionsRef.current = {
+          ...latestQualityWireOptionsRef.current,
+          hwDecodeMaxHeightCapPx: 720,
+        };
+      }
+      if (effectiveCrashes >= 2) {
+        h264RuntimeFailedRef.current = true;
+        setActiveCodecLabel("RGB565-Fast");
+        if (iosCrashBreakerLoggedCountRef.current < effectiveCrashes) {
+          iosCrashBreakerLoggedCountRef.current = effectiveCrashes;
+          logDiag(
+            "warn",
+            "video.decoder",
+            `iOS < 17 WebContent crash breaker active (crashes=${effectiveCrashes}) -> forcing 720p safe mode`
+          );
+        }
+      }
+    };
+
+    const queryIosLegacyCrashCount = (): Promise<number> => {
+      if (!isIosLegacyRaf) {
+        return Promise.resolve(0);
+      }
+      const fn = (
+        remoteApi as { getIosWebcontentCrashCount?: () => Promise<number> }
+      ).getIosWebcontentCrashCount;
+      if (typeof fn !== "function") {
+        return Promise.resolve(iosWebcontentCrashCountRef.current);
+      }
+      return fn()
+        .then((n) => (typeof n === "number" && Number.isFinite(n) ? n : 0))
+        .catch(() => iosWebcontentCrashCountRef.current);
+    };
+
+    const startInitialCodecAndSubscribe = (support: H264CodecSupport | null) => {
+      if (cancelled) return;
       codecProbePending = false;
-      if (!h264RuntimeFailedRef.current) {
-        ensureH264Decoder(support);
+      h264CodecRef.current = support;
+      setLocalCodecSupport(support);
+      const preferH264 = Boolean(support && !h264RuntimeFailedRef.current);
+      if (preferH264 && support) {
+        const dec = ensureH264Decoder(support);
+        while (preProbeH264Queue.length > 0) {
+          const queued = preProbeH264Queue.shift();
+          if (queued) {
+            dec.decodePacket(queued);
+          }
+        }
       } else {
+        if (!support) {
+          logDiag(
+            "warn",
+            "video.decoder",
+            "probeWebCodecsH264 returned null; falling back to RGB565-Fast"
+          );
+        }
+        preProbeH264Queue.length = 0;
         setActiveCodecLabel("RGB565-Fast");
       }
       const initialTargetId = activeTargetIdRef.current;
       if (initialTargetId) {
         dispatchStreamSubscribeForTarget(initialTargetId, false);
       }
-    } else {
-      void probeWebCodecsH264().then((support) => {
-        if (cancelled) return;
+    };
+
+    if (h264CodecRef.current !== null) {
+      const support = h264CodecRef.current;
+      if (isIosLegacyRaf) {
+        void queryIosLegacyCrashCount().then((crashes) => {
+          if (cancelled) return;
+          applyIosLegacyCrashBreakerOnConnect(crashes);
+          startInitialCodecAndSubscribe(support);
+        });
+      } else {
         codecProbePending = false;
-        h264CodecRef.current = support;
-        setLocalCodecSupport(support);
-        const preferH264 = Boolean(support && !h264RuntimeFailedRef.current);
-        if (preferH264 && support) {
-          const dec = ensureH264Decoder(support);
-          while (preProbeH264Queue.length > 0) {
-            const queued = preProbeH264Queue.shift();
-            if (queued) {
-              dec.decodePacket(queued);
-            }
-          }
+        if (!h264RuntimeFailedRef.current) {
+          ensureH264Decoder(support);
         } else {
-          if (!support) {
-            logDiag(
-              "warn",
-              "video.decoder",
-              "probeWebCodecsH264 returned null; falling back to RGB565-Fast"
-            );
-          }
-          preProbeH264Queue.length = 0;
           setActiveCodecLabel("RGB565-Fast");
         }
         const initialTargetId = activeTargetIdRef.current;
         if (initialTargetId) {
           dispatchStreamSubscribeForTarget(initialTargetId, false);
         }
-      });
+      }
+    } else {
+      void Promise.all([probeWebCodecsH264(), queryIosLegacyCrashCount()]).then(
+        ([support, crashes]) => {
+          if (cancelled) return;
+          applyIosLegacyCrashBreakerOnConnect(crashes);
+          startInitialCodecAndSubscribe(support);
+        }
+      );
     }
 
     let bwWindowStart = performance.now();
@@ -15293,6 +15612,7 @@ export default function App() {
           rafId = 0;
         }
         clearIosRafWatchdog();
+        clearIosLegacyDirectTimer();
         drawLatest();
       }
       const nowResume = performance.now();
@@ -15469,6 +15789,8 @@ export default function App() {
       }
       if (wsReconnectTimer) window.clearTimeout(wsReconnectTimer);
       clearIosRafWatchdog();
+      clearIosLegacyDirectTimer();
+      iosLegacyDirectTimerUntilMs = 0;
       if (rafId) cancelAnimationFrame(rafId);
       if (ws) {
         remoteApi.unregisterLiveFrameSocket(activeHostId, ws);
@@ -19534,7 +19856,8 @@ export default function App() {
     (next: VideoDecoderMode) => {
       const targetHostId = activeHost?.host_id ?? activeHostIdRef.current;
       const prevDecoderMode = videoDecoderModeRef.current;
-      const saved = saveVideoDecoderMode(next, targetHostId);
+      const sanitizedNext = sanitizeDecoderModeForPlatform(next);
+      const saved = saveVideoDecoderMode(sanitizedNext, targetHostId);
       setVideoDecoderMode(saved);
       videoDecoderModeRef.current = saved;
       if (activeH264DecoderRef.current) {
@@ -21244,7 +21567,8 @@ export default function App() {
             hostDisplayPrefs.scaleMode,
             fitWindowMapRef.current,
             activeEntry.hostId,
-            activeEntry.targetId
+            activeEntry.targetId,
+            hasPendingFitWindowOnConnect(activeEntry.hostId, activeEntry.targetId)
           );
           setStageViewportState((prev) => {
             const nextState: StageViewportState = {
@@ -21261,10 +21585,15 @@ export default function App() {
           setCustomBitrateMbps(hostDisplayPrefs.customBitrateMbps);
           setPreferYuv444(hostDisplayPrefs.preferYuv444);
           setDataSaver(hostDisplayPrefs.dataSaver);
+          const sanitizedHostDecoderMode = sanitizeDecoderModeForPlatform(
+            hostDisplayPrefs.decoderMode,
+            activeEntry.hostId,
+            true
+          );
           preferredCodecRef.current = hostDisplayPrefs.preferredCodec;
           setPreferredCodec(hostDisplayPrefs.preferredCodec);
-          videoDecoderModeRef.current = hostDisplayPrefs.decoderMode;
-          setVideoDecoderMode(hostDisplayPrefs.decoderMode);
+          videoDecoderModeRef.current = sanitizedHostDecoderMode;
+          setVideoDecoderMode(sanitizedHostDecoderMode);
           setLiveYuv444(false);
           void refreshHostsRef.current?.();
         } else {
@@ -23395,7 +23724,7 @@ export default function App() {
       activeTarget={activeTarget}
       streamStats={streamStats}
       fitWindowMap={fitWindowMap}
-      onChangeFitWindowMap={setFitWindowMap}
+      onChangeFitWindowMap={handleChangeFitWindowMap}
       hasFirstFrame={hasFirstFrame}
       streamStale={streamStale}
       setStreamStale={setStreamStale}
@@ -26067,7 +26396,10 @@ export default function App() {
         setCurrentPwdInput("");
         setNewPwdInput("");
         setAccountManageOpen(true);
+        refreshAccountSecurityMeta();
       }}
+      onOpenEmailBind={openEmailBindModal}
+      oauthRefreshNonce={oauthRefreshNonce}
       onSignOut={() => {
         setSignOutConfirmOpen(true);
       }}
@@ -26902,48 +27234,116 @@ export default function App() {
                 {t("app.cancel")}
               </Button>
             </div>
-            <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-              {account.display_name ?? account.email}
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-primary)" }}>
+                {account.display_name ?? account.email}
+              </div>
+              {account.email && (() => {
+                const isRelay = isOAuthRelayEmail(account.email);
+                return (
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
+                      <span style={{ fontSize: 12, color: "var(--text-secondary)", wordBreak: "break-all" }}>
+                        {account.email}
+                      </span>
+                      {isRelay && (
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: 600,
+                            padding: "1px 6px",
+                            borderRadius: 999,
+                            background: "rgba(245, 158, 11, 0.14)",
+                            border: "1px solid rgba(245, 158, 11, 0.4)",
+                            color: "#d97706",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {t("accountEmail.relayBadge")}
+                        </span>
+                      )}
+                    </div>
+                    {account.cloud_url && (
+                      <Button
+                        type="button"
+                        variant={isRelay ? "default" : "outline"}
+                        size="sm"
+                        style={{ height: 26, minHeight: 26, padding: "0 10px", fontSize: 11.5 }}
+                        onClick={() => {
+                          setAccountManageOpen(false);
+                          openEmailBindModal({
+                            hasPassword: accountHasPassword,
+                            totpEnabled: accountTotpEnabled,
+                            isRelayEmail: isRelay,
+                            emailOtpRequired: accountEmailOtpRequired,
+                          });
+                        }}
+                      >
+                        {isRelay ? t("accountEmail.bindBtn") : t("accountEmail.changeBtn")}
+                      </Button>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
             <form
               style={{ display: "flex", flexDirection: "column", gap: 8 }}
               onSubmit={(e) => {
                 e.preventDefault();
                 setAuthBusy(true);
+                const pwdCurrent = accountHasPassword ? currentPwdInput : "";
                 void remoteApi
-                  .changeCloudPassword(currentPwdInput, newPwdInput)
+                  .changeCloudPassword(pwdCurrent, newPwdInput)
                   .then(() => {
+                    const wasPasswordless = !accountHasPassword;
                     setCurrentPwdInput("");
                     setNewPwdInput("");
-                    showToast(t("app.passwordChangedToast"));
+                    setAccountHasPassword(true);
+                    setOauthRefreshNonce((n) => n + 1);
+                    showToast(
+                      wasPasswordless
+                        ? t("accountEmail.passwordSetToast")
+                        : t("app.passwordChangedToast")
+                    );
                   })
                   .catch((err) => showToast(localizeRemoteError(err, t)))
                   .finally(() => setAuthBusy(false));
               }}
             >
-              <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t("app.changePasswordTitle")}</div>
+              <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                {accountHasPassword
+                  ? t("app.changePasswordTitle")
+                  : t("accountEmail.setPasswordTitle")}
+              </div>
+              {accountHasPassword && (
+                <div className="grid min-w-0 gap-1.5">
+                  <Label htmlFor="ku-auth-currentPwdInput" className="text-[13px]">{t("desk.accountCurrentPwd")}</Label>
+                  <Input
+                    id="ku-auth-currentPwdInput"
+                    type="password"
+                    required
+                    value={currentPwdInput}
+                    onChange={(e) => setCurrentPwdInput(e.target.value)}
+                    placeholder={t("app.currentPasswordPlaceholder")}
+                  />
+                </div>
+              )}
               <div className="grid min-w-0 gap-1.5">
-                      <Label htmlFor="ku-auth-currentPwdInput" className="text-[13px]">{t("desk.accountCurrentPwd")}</Label>
-                      <Input id="ku-auth-currentPwdInput"
-                type="password"
-                value={currentPwdInput}
-                onChange={(e) => setCurrentPwdInput(e.target.value)}
-                placeholder={t("app.currentPasswordPlaceholder")}
-              />
-                    </div>
-              <div className="grid min-w-0 gap-1.5">
-                      <Label htmlFor="ku-auth-newPwdInput" className="text-[13px]">{t("desk.accountNewPwd")}</Label>
-                      <Input id="ku-auth-newPwdInput"
-                type="password"
-                required
-                minLength={6}
-                value={newPwdInput}
-                onChange={(e) => setNewPwdInput(e.target.value)}
-                placeholder={t("app.newPasswordPlaceholder")}
-              />
-                    </div>
+                <Label htmlFor="ku-auth-newPwdInput" className="text-[13px]">{t("desk.accountNewPwd")}</Label>
+                <Input
+                  id="ku-auth-newPwdInput"
+                  type="password"
+                  required
+                  minLength={6}
+                  value={newPwdInput}
+                  onChange={(e) => setNewPwdInput(e.target.value)}
+                  placeholder={t("app.newPasswordPlaceholder")}
+                />
+              </div>
               <Button type="submit" size="sm" disabled={authBusy}>
-                {t("app.changePasswordBtn")}
+                {accountHasPassword
+                  ? t("app.changePasswordBtn")
+                  : t("accountEmail.setPasswordBtn")}
               </Button>
             </form>
             <div
@@ -26983,6 +27383,340 @@ export default function App() {
           </Card>
         </div>
       )}
+
+      {CLOUD_COMPILED_IN && cloudEnabled && emailBindModalOpen && account?.signed_in && (() => {
+        const isRelay = isOAuthRelayEmail(account.email);
+        return (
+          <div className="kr-modal-backdrop" {...emailBindBackdropProps}>
+            <Card
+              className="ku-manage-modal p-5 shadow-none"
+              role="dialog"
+              aria-modal="true"
+              aria-label={
+                isRelay ? t("accountEmail.bindModalTitle") : t("accountEmail.changeModalTitle")
+              }
+              style={{
+                width: "100%",
+                maxWidth: 420,
+                padding: 18,
+                display: "flex",
+                flexDirection: "column",
+                gap: 12,
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <div style={{ fontSize: 15, fontWeight: 700 }}>
+                  {isRelay ? t("accountEmail.bindModalTitle") : t("accountEmail.changeModalTitle")}
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setEmailBindModalOpen(false)}
+                >
+                  {t("app.cancel")}
+                </Button>
+              </div>
+
+              {account.email && (
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: 12, color: "var(--text-secondary)" }}>
+                  <span>{t("accountEmail.currentEmailLabel")}:</span>
+                  <span style={{ color: "var(--text-primary)", fontWeight: 500, wordBreak: "break-all" }}>
+                    {account.email}
+                  </span>
+                  {isRelay && (
+                    <span
+                      style={{
+                        fontSize: 10.5,
+                        fontWeight: 600,
+                        padding: "1px 6px",
+                        borderRadius: 999,
+                        background: "rgba(245, 158, 11, 0.14)",
+                        border: "1px solid rgba(245, 158, 11, 0.4)",
+                        color: "#d97706",
+                      }}
+                    >
+                      {t("accountEmail.relayBadge")}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {isRelay && (
+                <div
+                  style={{
+                    fontSize: 11.5,
+                    padding: "7px 10px",
+                    borderRadius: 8,
+                    background: "rgba(245, 158, 11, 0.08)",
+                    border: "1px solid rgba(245, 158, 11, 0.28)",
+                    color: "var(--text-secondary)",
+                    lineHeight: 1.45,
+                  }}
+                >
+                  {t("accountEmail.relayHint")}
+                </div>
+              )}
+
+              {emailBindLegacyCoreFallback && (
+                <div
+                  style={{
+                    fontSize: 12,
+                    padding: "9px 11px",
+                    borderRadius: 8,
+                    background: "rgba(245, 158, 11, 0.12)",
+                    border: "1px solid rgba(245, 158, 11, 0.4)",
+                    color: "var(--text-primary)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                    lineHeight: 1.45,
+                  }}
+                >
+                  <div>{t("accountEmail.legacyCoreFallbackDesc")}</div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      void remoteApi.openExternalUrl(ACCOUNT_CONTROL_CENTER_URL).catch(() => {});
+                    }}
+                  >
+                    {t("accountEmail.openControlCenterBtn")}
+                  </Button>
+                </div>
+              )}
+
+              <form
+                style={{ display: "flex", flexDirection: "column", gap: 10 }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const cleanEmail = emailBindNewEmail.trim();
+                  if (!cleanEmail || !cleanEmail.includes("@") || !cleanEmail.includes(".")) {
+                    showToast(t("app.invalidMemberEmail"));
+                    return;
+                  }
+                  const cleanCode = emailBindCode.trim();
+                  if (accountEmailOtpRequired && cleanCode.length < 6) {
+                    showToast(t("app.emailCodeRequired"));
+                    return;
+                  }
+                  if (!accountHasPassword && emailBindSetPwd.trim() && emailBindSetPwd.length < 6) {
+                    showToast(t("accountEmail.passwordMinLenError"));
+                    return;
+                  }
+                  const cleanTotp = emailBindTotpCode.trim();
+                  if (accountTotpEnabled && cleanTotp.length < 6) {
+                    showToast(t("accountEmail.totpRequiredError"));
+                    return;
+                  }
+                  setEmailBindSubmitting(true);
+                  void remoteApi
+                    .changeAccountEmail({
+                      newEmail: cleanEmail,
+                      code: cleanCode || undefined,
+                      currentPassword: accountHasPassword ? emailBindCurrentPwd : undefined,
+                      setPassword:
+                        !accountHasPassword && emailBindSetPwd ? emailBindSetPwd : undefined,
+                      totpCode: accountTotpEnabled ? cleanTotp : undefined,
+                    })
+                    .then((res) => {
+                      const nextEmail = res?.email?.trim() || cleanEmail;
+                      setAccount((prev) => (prev ? { ...prev, email: nextEmail } : prev));
+                      setAccountHasPassword(Boolean(res?.has_password ?? accountHasPassword));
+                      setOauthRefreshNonce((n) => n + 1);
+                      void remoteApi
+                        .getAccountSession()
+                        .then((sess) => {
+                          if (sess?.signed_in) {
+                            setAccount((prev) => ({
+                              ...sess,
+                              email: sess.email || nextEmail || prev?.email || null,
+                            }));
+                          }
+                        })
+                        .catch(() => {});
+                      showToast(
+                        isRelay
+                          ? t("accountEmail.bindSuccessToast")
+                          : t("accountEmail.changeSuccessToast")
+                      );
+                      setEmailBindModalOpen(false);
+                      setEmailBindNewEmail("");
+                      setEmailBindCode("");
+                      setEmailBindCurrentPwd("");
+                      setEmailBindSetPwd("");
+                      setEmailBindTotpCode("");
+                    })
+                    .catch((err) => {
+                      if (isUnknownTauriCommandError(err)) {
+                        setEmailBindLegacyCoreFallback(true);
+                        showToast(t("accountEmail.legacyCoreFallbackToast"));
+                        void remoteApi.openExternalUrl(ACCOUNT_CONTROL_CENTER_URL).catch(() => {});
+                        return;
+                      }
+                      showToast(localizeRemoteError(err, t));
+                    })
+                    .finally(() => setEmailBindSubmitting(false));
+                }}
+              >
+                <div className="grid min-w-0 gap-1.5">
+                  <Label htmlFor="ku-email-bind-new" className="text-[13px]">
+                    {t("accountEmail.newEmailLabel")}
+                  </Label>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <Input
+                      id="ku-email-bind-new"
+                      type="email"
+                      required
+                      value={emailBindNewEmail}
+                      onChange={(e) => setEmailBindNewEmail(e.target.value)}
+                      placeholder={t("accountEmail.newEmailPlaceholder")}
+                      style={{ flex: 1 }}
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={emailBindSendingCode || emailBindCooldown > 0}
+                      style={{ flexShrink: 0 }}
+                      onClick={() => {
+                        const cleanEmail = emailBindNewEmail.trim();
+                        if (!cleanEmail || !cleanEmail.includes("@") || !cleanEmail.includes(".")) {
+                          showToast(t("app.invalidMemberEmail"));
+                          return;
+                        }
+                        setEmailBindSendingCode(true);
+                        void remoteApi
+                          .sendAccountEmailChangeCode(cleanEmail)
+                          .then((res) => {
+                            setEmailBindLegacyCoreFallback(false);
+                            if (typeof res?.smtp_otp_required === "boolean") {
+                              setAccountEmailOtpRequired(res.smtp_otp_required);
+                            }
+                            const secs =
+                              typeof res?.resend_after_secs === "number" && res.resend_after_secs > 0
+                                ? Math.round(res.resend_after_secs)
+                                : 60;
+                            setEmailBindCooldown(secs);
+                            showToast(
+                              res?.smtp_otp_required === false
+                                ? res.message || t("accountEmail.otpNotRequiredHint")
+                                : t("accountEmail.codeSentToast")
+                            );
+                          })
+                          .catch((err) => {
+                            if (isUnknownTauriCommandError(err)) {
+                              setEmailBindLegacyCoreFallback(true);
+                              showToast(t("accountEmail.legacyCoreFallbackToast"));
+                              void remoteApi
+                                .openExternalUrl(ACCOUNT_CONTROL_CENTER_URL)
+                                .catch(() => {});
+                              return;
+                            }
+                            showToast(localizeRemoteError(err, t));
+                          })
+                          .finally(() => setEmailBindSendingCode(false));
+                      }}
+                    >
+                      {emailBindCooldown > 0
+                        ? t("app.resendCodeCountdown", { secs: emailBindCooldown })
+                        : t("accountEmail.sendCodeBtn")}
+                    </Button>
+                  </div>
+                </div>
+
+                {accountEmailOtpRequired ? (
+                  <div className="grid min-w-0 gap-1.5">
+                    <Label htmlFor="ku-email-bind-code" className="text-[13px]">
+                      {t("accountEmail.codeLabel")}
+                    </Label>
+                    <Input
+                      id="ku-email-bind-code"
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      required
+                      value={emailBindCode}
+                      onChange={(e) => setEmailBindCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                      placeholder={t("accountEmail.codePlaceholder")}
+                    />
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                    {t("accountEmail.otpNotRequiredHint")}
+                  </div>
+                )}
+
+                {accountHasPassword ? (
+                  <div className="grid min-w-0 gap-1.5">
+                    <Label htmlFor="ku-email-bind-curpwd" className="text-[13px]">
+                      {t("accountEmail.currentPasswordLabel")}
+                    </Label>
+                    <Input
+                      id="ku-email-bind-curpwd"
+                      type="password"
+                      required
+                      value={emailBindCurrentPwd}
+                      onChange={(e) => setEmailBindCurrentPwd(e.target.value)}
+                      placeholder={t("accountEmail.currentPasswordPlaceholder")}
+                    />
+                  </div>
+                ) : (
+                  <div className="grid min-w-0 gap-1.5">
+                    <Label htmlFor="ku-email-bind-setpwd" className="text-[13px]">
+                      {t("accountEmail.setPasswordOptionalLabel")}
+                    </Label>
+                    <Input
+                      id="ku-email-bind-setpwd"
+                      type="password"
+                      minLength={6}
+                      value={emailBindSetPwd}
+                      onChange={(e) => setEmailBindSetPwd(e.target.value)}
+                      placeholder={t("accountEmail.setPasswordOptionalPlaceholder")}
+                    />
+                  </div>
+                )}
+
+                {accountTotpEnabled && (
+                  <div className="grid min-w-0 gap-1.5">
+                    <Label htmlFor="ku-email-bind-totp" className="text-[13px]">
+                      {t("accountEmail.totpLabel")}
+                    </Label>
+                    <Input
+                      id="ku-email-bind-totp"
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      required
+                      value={emailBindTotpCode}
+                      onChange={(e) => setEmailBindTotpCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                      placeholder={t("accountEmail.totpPlaceholder")}
+                    />
+                  </div>
+                )}
+
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 2 }}>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setEmailBindModalOpen(false)}
+                  >
+                    {t("app.cancel")}
+                  </Button>
+                  <Button type="submit" size="sm" disabled={emailBindSubmitting}>
+                    {isRelay
+                      ? t("accountEmail.confirmBindBtn")
+                      : t("accountEmail.confirmChangeBtn")}
+                  </Button>
+                </div>
+              </form>
+            </Card>
+          </div>
+        );
+      })()}
 
       <MobileQrScannerModal
         open={qrScannerOpen}

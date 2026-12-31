@@ -4029,7 +4029,10 @@
     "errChannelFailed": "SSH-Shell konnte nicht geöffnet werden.",
     "errConfigInvalid": "Ungültige SSH-Konfiguration.",
     "errSyncInitRequired": "Erst Sync-Passphrase festlegen.",
-    "errSyncUnlockRequired": "Erst E2EE-Sync-Tresor entsperren."
+    "errSyncUnlockRequired": "Erst E2EE-Sync-Tresor entsperren.",
+    "errSyncVaultDecryptFailed": "Entschlüsselung des verschlüsselten Cloud-Sync-Tresors fehlgeschlagen (Schlüssel- oder Revisionsabweichung). Bitte geben Sie die Cloud-Sync-Passphrase erneut ein, entsperren Sie den Tresor und versuchen Sie es erneut.",
+    "errSyncVaultCorrupted": "Integritätsprüfung des verschlüsselten Cloud-Sync-Tresors fehlgeschlagen. Bitte starten Sie die Synchronisierung erneut oder entsperren Sie den Tresor erneut.",
+    "errSyncVaultEncryptFailed": "Verschlüsselung des Cloud-Sync-Tresors fehlgeschlagen. Bitte entsperren Sie den Tresor erneut und versuchen Sie es noch einmal."
   },
   "endpointSwitch": {
     "label": "Verbindungsadresse",
@@ -4737,5 +4740,39 @@
     "queueBatchMeta": "{hosts} Hosts · {failed} fehlgeschlagen · {skipped} übersprungen",
     "queueCancelBtn": "Abbrechen",
     "queueRetryBtn": "Wiederholen"
+  },
+  "accountEmail": {
+    "relayBadge": "OAuth-Relay-E-Mail",
+    "bindBtn": "E-Mail verknüpfen",
+    "changeBtn": "E-Mail ändern",
+    "relayHint": "Sie verwenden eine temporäre OAuth-Relay-E-Mail. Verknüpfen Sie eine echte E-Mail und legen Sie ein Passwort fest, um sich direkt ohne Proxy/VPN anzumelden – Ihre OAuth-Verknüpfung bleibt erhalten.",
+    "bindModalTitle": "E-Mail-Adresse verknüpfen",
+    "changeModalTitle": "Anmelde-E-Mail ändern",
+    "currentEmailLabel": "Aktuelle E-Mail",
+    "newEmailLabel": "Neue E-Mail-Adresse",
+    "newEmailPlaceholder": "Neue E-Mail-Adresse eingeben",
+    "sendCodeBtn": "Code senden",
+    "codeLabel": "E-Mail-Bestätigungscode",
+    "codePlaceholder": "6-stelligen Code eingeben",
+    "currentPasswordLabel": "Aktuelles Passwort",
+    "currentPasswordPlaceholder": "Aktuelles Passwort zur Bestätigung eingeben",
+    "setPasswordOptionalLabel": "Auch Anmeldepasswort festlegen (optional, mind. 6 Zeichen)",
+    "setPasswordOptionalPlaceholder": "Leer lassen, um vorerst zu überspringen",
+    "totpLabel": "Authenticator-2FA-Code",
+    "totpPlaceholder": "6-stelligen Authenticator-Code eingeben",
+    "confirmBindBtn": "E-Mail verknüpfen",
+    "confirmChangeBtn": "E-Mail-Änderung bestätigen",
+    "codeSentToast": "Bestätigungscode wurde an Ihre neue E-Mail gesendet.",
+    "otpNotRequiredHint": "Der Server erfordert keinen E-Mail-Code; Sie können direkt absenden.",
+    "bindSuccessToast": "E-Mail erfolgreich verknüpft! Sie können sich jetzt direkt damit anmelden.",
+    "changeSuccessToast": "E-Mail-Adresse erfolgreich aktualisiert!",
+    "passwordMinLenError": "Das Passwort muss mindestens 6 Zeichen lang sein",
+    "totpRequiredError": "Bitte geben Sie den 6-stelligen Authenticator-Code ein",
+    "legacyCoreFallbackDesc": "Diese Client-Core-Version unterstützt E-Mail-Änderungen in der App noch nicht. Öffnen Sie das Web-Kontrollzentrum im Browser.",
+    "legacyCoreFallbackToast": "Für E-Mail-Änderungen in der App ist ein neuerer Core erforderlich. Das Kontrollzentrum wird im Browser geöffnet.",
+    "openControlCenterBtn": "Kontrollzentrum im Browser öffnen",
+    "setPasswordTitle": "Anmeldepasswort festlegen",
+    "setPasswordBtn": "Passwort festlegen",
+    "passwordSetToast": "Anmeldepasswort erfolgreich festgelegt!"
   }
 }

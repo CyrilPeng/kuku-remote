@@ -102,6 +102,7 @@ import {
   type BuildFlavorInfo,
   type ConnectedHostView,
   type ConnectionRouteMode,
+  isOAuthRelayEmail,
   type DesktopPermissionStatus,
   type DirectCipherMode,
   type DiscoveredPeer,
@@ -288,6 +289,13 @@ interface SettingsCenterViewProps {
   onOpenQrScanner: () => void;
   onOpenAuthModal: (mode: "qr" | "login" | "register") => void;
   onOpenAccountManage: () => void;
+  onOpenEmailBind?: (info?: {
+    hasPassword?: boolean;
+    totpEnabled?: boolean;
+    isRelayEmail?: boolean;
+    emailOtpRequired?: boolean;
+  }) => void;
+  oauthRefreshNonce?: number;
   onSignOut: () => void;
   onEmergencyStopAgent: () => void;
   onDisconnectActiveAgent?: () => void;
@@ -521,6 +529,13 @@ interface OAuthIdentitiesSnapshotCompat {
   bindings?: OAuthBindingEntryCompat[];
   has_password?: boolean;
   hasPassword?: boolean;
+  email?: string | null;
+  is_oauth_relay_email?: boolean;
+  isOauthRelayEmail?: boolean;
+  email_otp_required?: boolean;
+  emailOtpRequired?: boolean;
+  totp_enabled?: boolean;
+  totpEnabled?: boolean;
 }
 
 interface OAuthBindStartResponseCompat {
@@ -699,6 +714,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onOpenQrScanner,
     onOpenAuthModal,
     onOpenAccountManage,
+    onOpenEmailBind,
+    oauthRefreshNonce = 0,
     onSignOut,
     onEmergencyStopAgent,
     onDisconnectActiveAgent,
@@ -2889,6 +2906,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     account?.cloud_url,
     activeMenu,
     isMobile,
+    oauthRefreshNonce,
     refreshOAuthIdentities,
   ]);
 
@@ -4122,11 +4140,91 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           <div style={{ fontSize: 14.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                             {account.display_name ?? account.email}
                           </div>
-                          {account.email && (
-                            <div style={{ fontSize: 12, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                              {account.email}
-                            </div>
-                          )}
+                          {account.email && (() => {
+                            const relayEmail = Boolean(
+                              oauthSnapshot?.is_oauth_relay_email ??
+                                oauthSnapshot?.isOauthRelayEmail ??
+                                isOAuthRelayEmail(account.email)
+                            );
+                            const oauthHasPassword = oauthSnapshot
+                              ? Boolean(oauthSnapshot.has_password ?? oauthSnapshot.hasPassword)
+                              : undefined;
+                            const oauthTotpEnabled = Boolean(
+                              oauthSnapshot?.totp_enabled ??
+                                oauthSnapshot?.totpEnabled ??
+                                totpStatus?.totp_enabled
+                            );
+                            const oauthEmailOtpRequired =
+                              oauthSnapshot?.email_otp_required ??
+                              oauthSnapshot?.emailOtpRequired;
+                            return (
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  flexWrap: "wrap",
+                                  gap: 6,
+                                  marginTop: 2,
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    fontSize: 12,
+                                    color: "var(--text-muted)",
+                                    overflow: "hidden",
+                                    textOverflow: "ellipsis",
+                                    whiteSpace: "nowrap",
+                                    maxWidth: "100%",
+                                  }}
+                                >
+                                  {account.email}
+                                </span>
+                                {relayEmail && (
+                                  <span
+                                    style={{
+                                      fontSize: 10.5,
+                                      fontWeight: 600,
+                                      padding: "1px 6px",
+                                      borderRadius: 999,
+                                      background: "rgba(245, 158, 11, 0.14)",
+                                      border: "1px solid rgba(245, 158, 11, 0.4)",
+                                      color: "#d97706",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {t("accountEmail.relayBadge")}
+                                  </span>
+                                )}
+                                {account.cloud_url && onOpenEmailBind && (
+                                  <Button
+                                    type="button"
+                                    variant={relayEmail ? "default" : "outline"}
+                                    size="sm"
+                                    style={{
+                                      height: 22,
+                                      minHeight: 22,
+                                      padding: "0 8px",
+                                      fontSize: 11,
+                                      flexShrink: 0,
+                                    }}
+                                    onClick={() => {
+                                      triggerHapticSafe("light");
+                                      onOpenEmailBind({
+                                        hasPassword: oauthHasPassword,
+                                        totpEnabled: oauthTotpEnabled,
+                                        isRelayEmail: relayEmail,
+                                        emailOtpRequired: oauthEmailOtpRequired,
+                                      });
+                                    }}
+                                  >
+                                    {relayEmail
+                                      ? t("accountEmail.bindBtn")
+                                      : t("accountEmail.changeBtn")}
+                                  </Button>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </div>
                       </div>
                       {onOpenAvatarPicker && (
@@ -4143,6 +4241,26 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         </Button>
                       )}
                     </div>
+                    {account.cloud_url &&
+                      Boolean(
+                        oauthSnapshot?.is_oauth_relay_email ??
+                          oauthSnapshot?.isOauthRelayEmail ??
+                          isOAuthRelayEmail(account.email)
+                      ) && (
+                        <div
+                          style={{
+                            fontSize: 11.5,
+                            padding: "7px 10px",
+                            borderRadius: 8,
+                            background: "rgba(245, 158, 11, 0.08)",
+                            border: "1px solid rgba(245, 158, 11, 0.28)",
+                            color: "var(--text-secondary)",
+                            lineHeight: 1.45,
+                          }}
+                        >
+                          {t("accountEmail.relayHint")}
+                        </div>
+                      )}
                     {account.cloud_url && (() => {
                       const isLanOnlyPaused =
                         Boolean(agentHostStatus?.lan_only_mode) && !account.cloud_online;

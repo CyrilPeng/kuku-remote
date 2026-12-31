@@ -491,6 +491,34 @@ export interface OAuthIdentitiesSnapshot {
   providers: PublicOAuthProviderBrief[];
   bindings: OAuthIdentityBinding[];
   has_password: boolean;
+  email?: string | null;
+  is_oauth_relay_email?: boolean;
+  email_otp_required?: boolean;
+  totp_enabled?: boolean;
+}
+
+export interface SendAccountEmailChangeCodeResult {
+  ok: boolean;
+  message: string;
+  target_email: string;
+  expires_in_secs: number;
+  resend_after_secs: number;
+  smtp_otp_required: boolean;
+}
+
+export interface ChangeAccountEmailResult {
+  ok: boolean;
+  email: string;
+  has_password: boolean;
+  is_oauth_relay_email: boolean;
+}
+
+export function isOAuthRelayEmail(email?: string | null): boolean {
+  const normalized = (email ?? "").trim().toLowerCase();
+  return (
+    normalized.endsWith("@oauth.kukuvm.local") ||
+    normalized.endsWith("@privaterelay.linux.do")
+  );
 }
 
 export interface OAuthBindStartResult {

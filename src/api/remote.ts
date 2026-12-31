@@ -53,6 +53,8 @@ import type {
   OAuthBindStartResult,
   OAuthBindStatusResult,
   OAuthIdentitiesSnapshot,
+  SendAccountEmailChangeCodeResult,
+  ChangeAccountEmailResult,
   OfficialRelayNodeCert,
   PortMappingProbeResult,
   PortMappingRuleRuntimeView,
@@ -705,6 +707,38 @@ export const remoteApi = {
       return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
     }
     return invoke<void>("change_cloud_password", { currentPassword, newPassword });
+  },
+
+  sendAccountEmailChangeCode(newEmail: string): Promise<SendAccountEmailChangeCodeResult> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
+    return invoke<SendAccountEmailChangeCodeResult>("send_account_email_change_code", {
+      newEmail: newEmail.trim(),
+    });
+  },
+
+  changeAccountEmail(params: {
+    newEmail: string;
+    code?: string;
+    currentPassword?: string;
+    setPassword?: string;
+    totpCode?: string;
+  }): Promise<ChangeAccountEmailResult> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
+    return invoke<ChangeAccountEmailResult>("change_account_email", {
+      newEmail: params.newEmail.trim(),
+      code: params.code && params.code.trim() ? params.code.trim() : null,
+      currentPassword: params.currentPassword ? params.currentPassword : null,
+      setPassword: params.setPassword ? params.setPassword : null,
+      totpCode: params.totpCode && params.totpCode.trim() ? params.totpCode.trim() : null,
+    });
+  },
+
+  getIosWebcontentCrashCount(): Promise<number> {
+    return invoke<number>("get_ios_webcontent_crash_count").catch(() => 0);
   },
 
   requestCloudPasswordReset(
