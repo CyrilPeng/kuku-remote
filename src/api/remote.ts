@@ -31,8 +31,12 @@ import type {
   DesktopPermissionStatus,
   DiscoveredPeer,
   EphemeralTunnelInfo,
+  GamepadDriverInstallStatus,
+  GamepadHostCapabilities,
   HostTotpConfirmView,
   HostTotpMode,
+  LocalGamepadSnapshot,
+  RemoteGamepadDriverPromptResult,
   HostTotpRecoveryCodesView,
   HostTotpSetupView,
   HostTotpStatusView,
@@ -3011,6 +3015,32 @@ export const remoteApi = {
       ry,
       lt,
       rt,
+    });
+  },
+
+  getGamepadHostCapabilities(refresh = false): Promise<GamepadHostCapabilities> {
+    return invoke<GamepadHostCapabilities>("get_gamepad_host_capabilities", { refresh });
+  },
+
+  pollLocalNativeGamepad(): Promise<LocalGamepadSnapshot> {
+    return invoke<LocalGamepadSnapshot>("poll_local_native_gamepad");
+  },
+
+  getGamepadDriverInstallStatus(): Promise<GamepadDriverInstallStatus> {
+    return invoke<GamepadDriverInstallStatus>("get_gamepad_driver_install_status");
+  },
+
+  installLocalGamepadDriver(): Promise<GamepadDriverInstallStatus> {
+    return invoke<GamepadDriverInstallStatus>("install_local_gamepad_driver");
+  },
+
+  promptRemoteGamepadDriverInstall(
+    hostId: string,
+    controllerName?: string
+  ): Promise<RemoteGamepadDriverPromptResult> {
+    return invoke<RemoteGamepadDriverPromptResult>("prompt_remote_gamepad_driver_install", {
+      hostId,
+      controllerName: controllerName ?? null,
     });
   },
 

@@ -2,6 +2,16 @@
 
 All notable bug fixes, enhancements, and release notes are documented in this file.
 
+## [v0.1.9.063] - 2026-12-31
+
+> **Cross-OS Xbox gamepad passthrough, one-click ViGEmBus install & remote host prompt** · 跨端实体 Xbox 手柄透传、虚拟驱动一键安装与远程激活提醒
+
+### ✨ Improvements & Architecture
+- **`gamepad`**: Implemented native Android gamepad capture, macOS IOHIDManager Xbox capture and desktop fallback mapper, zero-SDK Windows ViGEmBus Xbox 360 injection with one-click SHA-256-verified installer in Settings, remote controller-to-host install prompt RPC (PromptGamepadDriverInstall) with host popup dialog, Linux /dev/uinput support, and a live gamepad tester in Settings.
+
+### 📋 中文更新说明
+- **[优化 · `gamepad`]** 落地 Android 原生手柄采集（拦截 BUTTON_B 返回键/D-Pad/双摇杆/双扳机）、macOS 原生 IOHIDManager 蓝牙 Xbox 手柄采集与桌面键鼠映射兜底、Windows 零依赖 ViGEmBus 虚拟 Xbox 360 驱动注入及设置页一键下载校验安装（SHA-256 校验 + UAC 显式授权）、主控端激活被控端弹出驱动安装提醒（KrpRpcRequest::PromptGamepadDriverInstall）与 Linux /dev/uinput 虚拟手柄支持，并在「设置 → 显示与外设」提供实时手柄测试器。
+
 ## [v0.1.9.062] - 2026-12-31
 
 > **Count KuKuVM Host as a Single Device Slot, Fix Windows NVENC D3D11 race crash with SEH guard, stabilize iOS 16.4 decoding & crash breaker, and add native in-app email binding, Fix intermittent macOS headless virtual display on-connect fit-window resolution stall (#137) & 1 More Updates** · KuKuVM 按单设备槽位统计与展示、修复 Windows NVENC 并发崩溃与 SEH 兜底、iOS 16.4 白屏冻结熔断，并新增客户端原生邮箱绑定、修复 macOS 无头虚拟屏重连时自适应窗口分辨率间歇未生效（#137）等 4 项更新

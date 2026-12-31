@@ -12872,6 +12872,25 @@ impl KrpRemoteClient {
         }
     }
 
+    pub async fn prompt_gamepad_driver_install(
+        &self,
+        controller_name: Option<String>,
+    ) -> Result<KrpRpcMessage, String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::PromptGamepadDriverInstall { controller_name },
+                15,
+            )
+            .await?
+        {
+            msg @ KrpRpcMessage::GamepadDriverInstallPromptResult { .. } => Ok(msg),
+            KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!(
+                "unexpected PromptGamepadDriverInstall reply: {other:?}"
+            )),
+        }
+    }
+
     pub async fn set_lock_on_disconnect(&self, enabled: bool) -> Result<(), String> {
         match self
             .call_rpc(KrpRpcRequest::SetLockOnDisconnect { enabled }, 5)

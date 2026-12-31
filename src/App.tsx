@@ -110,6 +110,18 @@ import {
 import { isRemoteAudioPacket, RemoteAudioStreamPlayer } from "./utils/remoteAudioPlayer";
 import { MicUplinkCaptureSession, type MicUplinkMode } from "./utils/micUplinkCapture";
 import { loadCorePeripheralPreferences } from "./utils/corePeripheralPreferences";
+import type {
+  GamepadDriverInstallPromptEvent,
+  GamepadDriverInstallStatus,
+} from "./types/remote";
+import {
+  describeRemoteGamepadBackend,
+  gamepadSignature,
+  isGamepadSnapshotActive,
+  readHtml5GamepadSnapshot,
+  VIGEMBUS_DOWNLOAD_URL,
+  type GamepadWireSnapshot,
+} from "./utils/gamepadBridge";
 import { MfaLoginChallengeDialog } from "./components/TotpTwoFactorPanel";
 import {
   type ActiveVideoCodecKind,
@@ -2430,6 +2442,14 @@ export default function App() {
   const [activeKeymap, setActiveKeymap] = useState<KeymapProfile | null>(null);
   const heldKeysRef = useRef<Set<string>>(new Set());
   const [toast, setToast] = useState<string | null>(null);
+  const [hostGamepadDriverPrompt, setHostGamepadDriverPrompt] =
+    useState<GamepadDriverInstallPromptEvent | null>(null);
+  const [hostGamepadInstallStatus, setHostGamepadInstallStatus] =
+    useState<GamepadDriverInstallStatus | null>(null);
+  const [dismissedRemoteGamepadBannerHostId, setDismissedRemoteGamepadBannerHostId] = useState<
+    string | null
+  >(null);
+  const [remoteGamepadPromptBusy, setRemoteGamepadPromptBusy] = useState(false);
 
   const [standaloneReq, setStandaloneReq] = useState<RemoteAppLaunchUri | null>(() =>
     parseQueryLaunchUri()
@@ -4331,6 +4351,27 @@ export default function App() {
     }).then((fn) => {
       unlistenGuard = fn;
     });
+    let unlistenGamepadPrompt: (() => void) | undefined;
+    let unlistenGamepadInstallProg: (() => void) | undefined;
+    void listen<GamepadDriverInstallPromptEvent>("gamepad-driver-install-prompt", (ev) => {
+      if (isStandaloneSessionRef.current || !ev.payload) return;
+      setHostGamepadDriverPrompt(ev.payload);
+      void remoteApi
+        .getGamepadDriverInstallStatus()
+        .then(setHostGamepadInstallStatus)
+        .catch(() => {});
+    }).then((fn) => {
+      unlistenGamepadPrompt = fn;
+    });
+    void listen<GamepadDriverInstallStatus>("gamepad-driver-install-progress", (ev) => {
+      if (isStandaloneSessionRef.current || !ev.payload) return;
+      setHostGamepadInstallStatus(ev.payload);
+      if (ev.payload.driver_ready) {
+        void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+      }
+    }).then((fn) => {
+      unlistenGamepadInstallProg = fn;
+    });
     void listen<RemoteAuthPendingEvent>("remote-auth-pending", (ev) => {
       const p = ev.payload;
       if (!p) return;
@@ -4607,6 +4648,8 @@ export default function App() {
     return () => {
       unlistenApproval?.();
       unlistenGuard?.();
+      unlistenGamepadPrompt?.();
+      unlistenGamepadInstallProg?.();
       unlistenAuthPending?.();
       unlistenNavSection?.();
       unlistenSignOut?.();
@@ -18741,58 +18784,242 @@ export default function App() {
     clearPendingStreamQualityCoalesce,
   ]);
 
-  // Native HTML5 Gamepad -> KRP `OP_INPUT_GAMEPAD` (0% CPU when no physical controller is attached).
+  // Cross-platform physical gamepad -> KRP `OP_INPUT_GAMEPAD` (`docs/31`):
+  // - Android: native `KukuHardwareInputBridge` (`window.__kukuOnNativeGamepadState`) intercepts
+  //   `SOURCE_GAMEPAD`/`SOURCE_JOYSTICK` before Android steals `B` as Back or drops triggers/HAT.
+  // - macOS desktop: native `IOHIDManager` (`pollLocalNativeGamepad`) captures Bluetooth Xbox
+  //   controllers even when WKWebView's `navigator.getGamepads()` stays asleep.
+  // - Windows/Linux/Web: standard W3C HTML5 `navigator.getGamepads()` fallback.
+  // Consumes 0% CPU when no physical controller is attached and enforces `!viewOnlyMode`.
+  const nativeGamepadLatestRef = useRef<{ atMs: number; snap: GamepadWireSnapshot } | null>(null);
+  const gamepadNoticeHostRef = useRef<string>("");
+
   useEffect(() => {
     const checkPads = () => {
       const pads = navigator.getGamepads ? Array.from(navigator.getGamepads()).filter(Boolean) : [];
-      setGamepadConnected(pads.length > 0);
+      if (pads.length > 0) {
+        setGamepadConnected(true);
+      } else if (!nativeGamepadLatestRef.current?.snap.connected) {
+        setGamepadConnected(false);
+      }
+    };
+    const win = window as Window & {
+      __kukuOnNativeGamepadDevice?: (connected: boolean, deviceName: string) => void;
+      __kukuOnNativeGamepadState?: (
+        buttons: number,
+        lx: number,
+        ly: number,
+        rx: number,
+        ry: number,
+        lt: number,
+        rt: number,
+        deviceName: string
+      ) => void;
+    };
+    win.__kukuOnNativeGamepadDevice = (connected, deviceName) => {
+      if (connected) {
+        nativeGamepadLatestRef.current = {
+          atMs: performance.now(),
+          snap: {
+            connected: true,
+            name: deviceName || "Gamepad",
+            source: "android-native",
+            buttons: 0,
+            lx: 0,
+            ly: 0,
+            rx: 0,
+            ry: 0,
+            lt: 0,
+            rt: 0,
+          },
+        };
+        setGamepadConnected(true);
+      } else {
+        nativeGamepadLatestRef.current = null;
+        checkPads();
+      }
+      window.dispatchEvent(
+        new CustomEvent("kuku-native-gamepad-snapshot", {
+          detail: nativeGamepadLatestRef.current?.snap ?? null,
+        })
+      );
+    };
+    win.__kukuOnNativeGamepadState = (buttons, lx, ly, rx, ry, lt, rt, deviceName) => {
+      const snap: GamepadWireSnapshot = {
+        connected: true,
+        name: deviceName || "Gamepad",
+        source: "android-native",
+        buttons: buttons >>> 0,
+        lx: lx | 0,
+        ly: ly | 0,
+        rx: rx | 0,
+        ry: ry | 0,
+        lt: lt & 0xffff,
+        rt: rt & 0xffff,
+      };
+      nativeGamepadLatestRef.current = { atMs: performance.now(), snap };
+      setGamepadConnected(true);
+      window.dispatchEvent(new CustomEvent("kuku-native-gamepad-snapshot", { detail: snap }));
     };
     checkPads();
     window.addEventListener("gamepadconnected", checkPads);
     window.addEventListener("gamepaddisconnected", checkPads);
     return () => {
+      delete win.__kukuOnNativeGamepadDevice;
+      delete win.__kukuOnNativeGamepadState;
       window.removeEventListener("gamepadconnected", checkPads);
       window.removeEventListener("gamepaddisconnected", checkPads);
     };
   }, []);
 
   useEffect(() => {
-    if (!gamepadConnected || !streamShouldRun || !activeHostId || !activeHostConnected) return;
+    if (!streamShouldRun || !activeHostId || !activeHostConnected || viewOnlyMode) return;
     let cancelled = false;
     let rafId = 0;
     let lastSig = "";
-    const quantAxis = (v: number) => Math.max(-32767, Math.min(32767, Math.round((Math.abs(v) < 0.08 ? 0 : v) * 32767)));
+    let sentAnyActive = false;
+    let macPollTimer: number | null = null;
+    let macPollBusy = false;
+    const isMacNativeTauri =
+      flavorInfoRef.current?.os_platform === "macos" && !isWebControllerRuntime();
+
+    const maybeNotifyHostGamepadMode = (snap: GamepadWireSnapshot) => {
+      if (!isGamepadSnapshotActive(snap)) return;
+      const targetNow = activeTargetObjRef.current;
+      const noticeKey = `${activeHostId}:${targetNow?.id ?? ""}:${targetNow?.capabilities?.input?.gamepad_backend ?? ""}`;
+      if (gamepadNoticeHostRef.current === noticeKey) return;
+      gamepadNoticeHostRef.current = noticeKey;
+      const backend = describeRemoteGamepadBackend(
+        targetNow?.capabilities?.input,
+        targetNow?.capabilities?.node_kind
+      );
+      if (backend.kind === "driver_missing" && backend.backend === "vigem_missing") {
+        showToast(t("pluginCatalog.gamepadVigem.toastVigemMissing"));
+      } else if (backend.kind === "desktop_fallback") {
+        showToast(t("pluginCatalog.gamepadVigem.toastMacFallback"));
+      }
+    };
+
+    const sendSnapshotIfChanged = (snap: GamepadWireSnapshot) => {
+      if (cancelled || viewOnlyModeRef.current) return;
+      const sig = gamepadSignature(snap);
+      if (sig === lastSig) return;
+      lastSig = sig;
+      if (isGamepadSnapshotActive(snap)) {
+        sentAnyActive = true;
+        lastStageUserInputAtRef.current = performance.now();
+        maybeNotifyHostGamepadMode(snap);
+      }
+      void remoteApi
+        .sendRemoteGamepad(
+          activeHostId,
+          snap.buttons,
+          snap.lx,
+          snap.ly,
+          snap.rx,
+          snap.ry,
+          snap.lt,
+          snap.rt
+        )
+        .catch(() => {});
+    };
+
+    const onNativeSnapEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<GamepadWireSnapshot | null>).detail;
+      if (detail && detail.connected) {
+        sendSnapshotIfChanged(detail);
+      } else if (sentAnyActive) {
+        sentAnyActive = false;
+        lastSig = "0:0:0:0:0:0:0";
+        void remoteApi.sendRemoteGamepad(activeHostId, 0, 0, 0, 0, 0, 0, 0).catch(() => {});
+      }
+    };
+    window.addEventListener("kuku-native-gamepad-snapshot", onNativeSnapEvent);
+
     const tick = () => {
       if (cancelled) return;
-      const pad = navigator.getGamepads?.().find((g): g is Gamepad => g != null && g.connected);
-      if (pad) {
-        let btns = 0;
-        const limit = Math.min(pad.buttons.length, 32);
-        for (let i = 0; i < limit; i++) {
-          if (pad.buttons[i]?.pressed) btns |= 1 << i;
-        }
-        const lx = quantAxis(pad.axes[0] ?? 0);
-        const ly = quantAxis(pad.axes[1] ?? 0);
-        const rx = quantAxis(pad.axes[2] ?? 0);
-        const ry = quantAxis(pad.axes[3] ?? 0);
-        const lt = Math.round(Math.max(0, Math.min(1, pad.buttons[6]?.value ?? 0)) * 65535);
-        const rt = Math.round(Math.max(0, Math.min(1, pad.buttons[7]?.value ?? 0)) * 65535);
-        const sig = `${btns}:${lx}:${ly}:${rx}:${ry}:${lt}:${rt}`;
-        if (sig !== lastSig) {
-          lastSig = sig;
-          void remoteApi
-            .sendRemoteGamepad(activeHostId, btns, lx, ly, rx, ry, lt, rt)
-            .catch(() => {});
+      const now = performance.now();
+      const nativeRecent =
+        nativeGamepadLatestRef.current &&
+        nativeGamepadLatestRef.current.snap.connected &&
+        now - nativeGamepadLatestRef.current.atMs < 2500;
+      if (!nativeRecent) {
+        const html5Snap = readHtml5GamepadSnapshot();
+        if (html5Snap) {
+          sendSnapshotIfChanged(html5Snap);
         }
       }
-      rafId = requestAnimationFrame(tick);
+      if (gamepadConnected) {
+        rafId = requestAnimationFrame(tick);
+      }
     };
-    rafId = requestAnimationFrame(tick);
+    if (gamepadConnected) {
+      rafId = requestAnimationFrame(tick);
+    }
+
+    // macOS native IOHIDManager poller: 16ms when a physical gamepad is connected, 1000ms idle probe.
+    const scheduleMacNativePoll = (delayMs: number) => {
+      if (cancelled || !isMacNativeTauri) return;
+      macPollTimer = window.setTimeout(() => {
+        if (cancelled || macPollBusy) return;
+        macPollBusy = true;
+        remoteApi
+          .pollLocalNativeGamepad()
+          .then((res) => {
+            if (cancelled) return;
+            if (res && res.connected) {
+              const snap: GamepadWireSnapshot = {
+                connected: true,
+                name: res.name || "Gamepad",
+                source: "macos-native",
+                vendorId: res.vendor_id,
+                productId: res.product_id,
+                buttons: res.buttons >>> 0,
+                lx: res.lx | 0,
+                ly: res.ly | 0,
+                rx: res.rx | 0,
+                ry: res.ry | 0,
+                lt: res.lt & 0xffff,
+                rt: res.rt & 0xffff,
+              };
+              nativeGamepadLatestRef.current = { atMs: performance.now(), snap };
+              setGamepadConnected(true);
+              sendSnapshotIfChanged(snap);
+              scheduleMacNativePoll(16);
+            } else {
+              if (nativeGamepadLatestRef.current?.snap.source === "macos-native") {
+                nativeGamepadLatestRef.current = null;
+                if (sentAnyActive) {
+                  sentAnyActive = false;
+                  lastSig = "0:0:0:0:0:0:0";
+                  void remoteApi.sendRemoteGamepad(activeHostId, 0, 0, 0, 0, 0, 0, 0).catch(() => {});
+                }
+              }
+              scheduleMacNativePoll(1000);
+            }
+          })
+          .catch(() => {
+            scheduleMacNativePoll(2000);
+          })
+          .finally(() => {
+            macPollBusy = false;
+          });
+      }, delayMs);
+    };
+    if (isMacNativeTauri) {
+      scheduleMacNativePoll(120);
+    }
+
     return () => {
       cancelled = true;
-      cancelAnimationFrame(rafId);
+      window.removeEventListener("kuku-native-gamepad-snapshot", onNativeSnapEvent);
+      if (rafId) cancelAnimationFrame(rafId);
+      if (macPollTimer !== null) window.clearTimeout(macPollTimer);
+      if (sentAnyActive) {
+        void remoteApi.sendRemoteGamepad(activeHostId, 0, 0, 0, 0, 0, 0, 0).catch(() => {});
+      }
     };
-  }, [gamepadConnected, streamShouldRun, activeHostId, activeHostConnected]);
+  }, [gamepadConnected, streamShouldRun, activeHostId, activeHostConnected, viewOnlyMode, showToast]);
 
   useEffect(() => {
     if (!isAndroidMobile || !activeIsDesktop || !activeHost?.connected || viewOnlyMode) return;
@@ -28664,6 +28891,237 @@ export default function App() {
           })();
         }}
       />
+
+      {streamShouldRun &&
+        activeHostId &&
+        activeHostConnected &&
+        !viewOnlyMode &&
+        gamepadConnected &&
+        activeTarget?.capabilities?.input?.gamepad_backend === "vigem_missing" &&
+        dismissedRemoteGamepadBannerHostId !== activeHostId && (
+          <div
+            role="status"
+            style={{
+              position: "fixed",
+              top: isMobileUi ? 54 : 58,
+              left: "50%",
+              transform: "translateX(-50%)",
+              zIndex: 1200,
+              maxWidth: "min(94vw, 560px)",
+              background: "var(--bg-surface, rgba(22, 24, 30, 0.94))",
+              color: "var(--text-primary, #f5f7fb)",
+              border: "1px solid var(--border-strong, rgba(255,255,255,0.16))",
+              borderRadius: 12,
+              padding: "10px 14px",
+              boxShadow: "0 10px 28px rgba(0,0,0,0.32)",
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              backdropFilter: "blur(12px)",
+            }}
+          >
+            <div style={{ fontSize: 12.5, lineHeight: 1.4, flex: "1 1 220px" }}>
+              <div style={{ fontWeight: 600 }}>
+                {t("pluginCatalog.gamepadVigem.controllerBannerTitle")}
+              </div>
+              <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                {t("pluginCatalog.gamepadVigem.controllerBannerDesc")}
+              </div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <button
+                type="button"
+                className="ku-btn ku-btn-primary"
+                style={{ fontSize: 12, padding: "5px 11px" }}
+                disabled={remoteGamepadPromptBusy}
+                onClick={() => {
+                  if (!activeHostId) return;
+                  setRemoteGamepadPromptBusy(true);
+                  const ctrlName = nativeGamepadLatestRef.current?.snap.name || undefined;
+                  void remoteApi
+                    .promptRemoteGamepadDriverInstall(activeHostId, ctrlName)
+                    .then((res) => {
+                      if (res.driver_ready || res.status === "already_installed") {
+                        showToast(t("pluginCatalog.gamepadVigem.remoteAlreadyInstalledToast"));
+                        void refreshHostsRef.current?.();
+                      } else if (res.status === "prompted") {
+                        showToast(t("pluginCatalog.gamepadVigem.remotePromptSentToast"));
+                        // Refresh host target capabilities periodically so banner clears right after install.
+                        window.setTimeout(() => void refreshHostsRef.current?.(), 6000);
+                        window.setTimeout(() => void refreshHostsRef.current?.(), 15000);
+                        window.setTimeout(() => void refreshHostsRef.current?.(), 28000);
+                      } else {
+                        showToast(res.detail || t("pluginCatalog.gamepadVigem.toastVigemMissing"));
+                      }
+                    })
+                    .catch((e) => showToast(localizeRemoteError(e, t)))
+                    .finally(() => setRemoteGamepadPromptBusy(false));
+                }}
+              >
+                {remoteGamepadPromptBusy
+                  ? t("pluginCatalog.gamepadVigem.activatingRemoteBtn")
+                  : t("pluginCatalog.gamepadVigem.activateRemoteInstallBtn")}
+              </button>
+              <button
+                type="button"
+                className="ku-btn"
+                style={{ fontSize: 12, padding: "5px 9px" }}
+                onClick={() => setDismissedRemoteGamepadBannerHostId(activeHostId)}
+              >
+                {t("common.close")}
+              </button>
+            </div>
+          </div>
+        )}
+
+      {hostGamepadDriverPrompt && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 1400,
+            background: "rgba(0, 0, 0, 0.56)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 16,
+            backdropFilter: "blur(6px)",
+          }}
+        >
+          <div
+            style={{
+              width: "min(94vw, 440px)",
+              background: "var(--bg-surface, #171a21)",
+              color: "var(--text-primary, #f5f7fb)",
+              border: "1px solid var(--border-strong, rgba(255,255,255,0.16))",
+              borderRadius: 14,
+              padding: "18px 20px",
+              boxShadow: "0 18px 48px rgba(0,0,0,0.45)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 12,
+            }}
+          >
+            <div style={{ fontSize: 15, fontWeight: 700 }}>
+              {t("pluginCatalog.gamepadVigem.hostModalTitle")}
+            </div>
+            <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+              {t("pluginCatalog.gamepadVigem.hostModalDesc", {
+                controller: hostGamepadDriverPrompt.controller_name || "Xbox Controller",
+                version: hostGamepadDriverPrompt.driver_version || "v1.22.0",
+              })}
+            </div>
+            {hostGamepadInstallStatus && hostGamepadInstallStatus.state !== "idle" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div
+                  style={{
+                    fontSize: 12,
+                    color:
+                      hostGamepadInstallStatus.state === "error"
+                        ? "var(--danger, #e5484d)"
+                        : hostGamepadInstallStatus.driver_ready
+                          ? "var(--success, #30a46c)"
+                          : "var(--text-secondary)",
+                    display: "flex",
+                    justifyContent: "space-between",
+                    gap: 8,
+                  }}
+                >
+                  <span>
+                    {hostGamepadInstallStatus.state === "downloading"
+                      ? t("pluginCatalog.gamepadVigem.stageDownloading")
+                      : hostGamepadInstallStatus.state === "verifying"
+                        ? t("pluginCatalog.gamepadVigem.stageVerifying")
+                        : hostGamepadInstallStatus.state === "installing"
+                          ? t("pluginCatalog.gamepadVigem.stageInstalling")
+                          : hostGamepadInstallStatus.state === "installed" ||
+                              hostGamepadInstallStatus.driver_ready
+                            ? t("pluginCatalog.gamepadVigem.stageInstalled")
+                            : t("pluginCatalog.gamepadVigem.stageError", {
+                                detail: hostGamepadInstallStatus.message,
+                              })}
+                  </span>
+                  {hostGamepadInstallStatus.progress_pct > 0 && (
+                    <span>{hostGamepadInstallStatus.progress_pct}%</span>
+                  )}
+                </div>
+                {(hostGamepadInstallStatus.state === "downloading" ||
+                  hostGamepadInstallStatus.state === "verifying" ||
+                  hostGamepadInstallStatus.state === "installing") && (
+                  <div
+                    style={{
+                      height: 6,
+                      borderRadius: 999,
+                      background: "var(--border-subtle, rgba(255,255,255,0.12))",
+                      overflow: "hidden",
+                    }}
+                  >
+                    <div
+                      style={{
+                        height: "100%",
+                        width: `${Math.max(4, Math.min(100, hostGamepadInstallStatus.progress_pct))}%`,
+                        background: "var(--accent, #3b82f6)",
+                        transition: "width 180ms ease",
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+            <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+              <button
+                type="button"
+                className="ku-btn"
+                onClick={() =>
+                  void remoteApi
+                    .openExternalUrl(hostGamepadDriverPrompt.download_url || VIGEMBUS_DOWNLOAD_URL)
+                    .catch(() => {})
+                }
+              >
+                {t("pluginCatalog.gamepadVigem.downloadVigem")}
+              </button>
+              <button
+                type="button"
+                className="ku-btn"
+                onClick={() => setHostGamepadDriverPrompt(null)}
+              >
+                {hostGamepadInstallStatus?.driver_ready
+                  ? t("common.close")
+                  : t("pluginCatalog.gamepadVigem.dismissModalBtn")}
+              </button>
+              {!hostGamepadInstallStatus?.driver_ready && (
+                <button
+                  type="button"
+                  className="ku-btn ku-btn-primary"
+                  disabled={
+                    hostGamepadInstallStatus?.state === "downloading" ||
+                    hostGamepadInstallStatus?.state === "verifying" ||
+                    hostGamepadInstallStatus?.state === "installing"
+                  }
+                  onClick={() => {
+                    void remoteApi
+                      .installLocalGamepadDriver()
+                      .then(setHostGamepadInstallStatus)
+                      .catch((e) => showToast(localizeRemoteError(e, t)));
+                  }}
+                >
+                  {hostGamepadInstallStatus?.state === "downloading" ||
+                  hostGamepadInstallStatus?.state === "verifying" ||
+                  hostGamepadInstallStatus?.state === "installing"
+                    ? t("pluginCatalog.gamepadVigem.installingBtn", {
+                        pct: hostGamepadInstallStatus.progress_pct,
+                      })
+                    : t("pluginCatalog.gamepadVigem.oneClickInstallBtn")}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {toast && (
         <div role="status" className="ku-toast">

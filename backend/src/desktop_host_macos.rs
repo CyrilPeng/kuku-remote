@@ -6738,8 +6738,34 @@ pub fn dispatch_input(
             },
             _ => {}
         },
-        KrpInputPacket::Gamepad { .. } => {}
+        KrpInputPacket::Gamepad {
+            buttons,
+            lx,
+            ly,
+            rx,
+            ry,
+            lt,
+            rt,
+        } => {
+            crate::gamepad_host::macos_desktop_fallback::handle_gamepad(
+                monitor,
+                state,
+                *buttons,
+                *lx,
+                *ly,
+                *rx,
+                *ry,
+                *lt,
+                *rt,
+                dispatch_input,
+            );
+        }
         KrpInputPacket::ReleaseAll => {
+            crate::gamepad_host::macos_desktop_fallback::release_all_with_dispatch(
+                monitor,
+                state,
+                dispatch_input,
+            );
             release_all_modifiers();
             state.held_modifier_mask = 0;
             state.fn_globe_held = false;

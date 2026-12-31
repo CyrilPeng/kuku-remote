@@ -19,6 +19,7 @@ pub mod autostart;
 pub mod cloud_account;
 pub mod desktop_host;
 pub mod frame_ws;
+pub mod gamepad_host;
 pub mod keep_awake;
 pub use keep_awake::KeepAwakeStatus;
 #[cfg(any(target_os = "linux", test))]

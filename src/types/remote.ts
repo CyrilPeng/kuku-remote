@@ -889,6 +889,55 @@ export interface PortMappingTargetCapabilities {
   guest_blocked?: boolean;
 }
 
+export interface GamepadHostCapabilities {
+  supported: boolean;
+  virtual_gamepad_slots: number;
+  backend: string;
+  driver_ready: boolean;
+  driver_download_url?: string | null;
+}
+
+export interface GamepadDriverInstallStatus {
+  state: "idle" | "downloading" | "verifying" | "installing" | "installed" | "error" | "unsupported";
+  progress_pct: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  driver_ready: boolean;
+  backend: string;
+  message: string;
+  installer_path?: string | null;
+}
+
+export interface GamepadDriverInstallPromptEvent {
+  session_id?: string;
+  controller_name: string;
+  backend: string;
+  driver_version: string;
+  installer_size_bytes: number;
+  download_url: string;
+}
+
+export interface RemoteGamepadDriverPromptResult {
+  status: "already_installed" | "prompted" | "unsupported" | string;
+  driver_ready: boolean;
+  backend: string;
+  detail: string;
+}
+
+export interface LocalGamepadSnapshot {
+  connected: boolean;
+  name: string;
+  vendor_id: number;
+  product_id: number;
+  buttons: number;
+  lx: number;
+  ly: number;
+  rx: number;
+  ry: number;
+  lt: number;
+  rt: number;
+}
+
 export interface TargetCapabilities {
   node_kind: RemoteNodeKind;
   media: {
@@ -909,6 +958,8 @@ export interface TargetCapabilities {
     relative_mouse: boolean;
     cursor_shape_sync: boolean;
     trackpad_gestures?: boolean;
+    virtual_gamepad_slots?: number;
+    gamepad_backend?: string | null;
   };
   transfer: {
     clipboard_sync: boolean;

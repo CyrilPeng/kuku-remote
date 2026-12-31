@@ -92,6 +92,15 @@ impl ui_port::UiPort for TauriUiPort {
     fn emit_json(&self, event: &str, payload: serde_json::Value) {
         let _ = self.app.emit(event, &payload);
         #[cfg(not(mobile))]
+        if event == "gamepad-driver-install-prompt" && !desktop_tray::is_quitting() {
+            let app = self.app.clone();
+            let _ = self.app.run_on_main_thread(move || {
+                if !desktop_tray::is_quitting() {
+                    desktop_tray::show_main_window(&app, None);
+                }
+            });
+        }
+        #[cfg(not(mobile))]
         if event == "piv-status-updated"
             && payload.get("locked").and_then(|v| v.as_bool()) == Some(true)
             && !desktop_tray::is_quitting()
@@ -4224,6 +4233,11 @@ fn run_gui_app() {
             commands::send_remote_wheel,
             commands::send_remote_trackpad_gesture,
             commands::send_remote_gamepad,
+            commands::get_gamepad_host_capabilities,
+            commands::poll_local_native_gamepad,
+            commands::get_gamepad_driver_install_status,
+            commands::install_local_gamepad_driver,
+            commands::prompt_remote_gamepad_driver_install,
             commands::set_remote_stream_quality,
             commands::set_remote_hybrid_gfx_mode,
             commands::get_host_hybrid_gfx_policy,

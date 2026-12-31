@@ -4386,6 +4386,63 @@ export async function webInvoke<T>(
       return undefined as unknown as T;
     }
 
+    case "get_gamepad_host_capabilities": {
+      return {
+        supported: false,
+        virtual_gamepad_slots: 0,
+        backend: "web_controller",
+        driver_ready: false,
+      } as unknown as T;
+    }
+
+    case "poll_local_native_gamepad": {
+      return {
+        connected: false,
+        name: "",
+        vendor_id: 0,
+        product_id: 0,
+        buttons: 0,
+        lx: 0,
+        ly: 0,
+        rx: 0,
+        ry: 0,
+        lt: 0,
+        rt: 0,
+      } as unknown as T;
+    }
+
+    case "get_gamepad_driver_install_status":
+    case "install_local_gamepad_driver": {
+      return {
+        state: "unsupported",
+        progress_pct: 0,
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        driver_ready: false,
+        backend: "web_controller",
+        message: "web_controller_only",
+      } as unknown as T;
+    }
+
+    case "prompt_remote_gamepad_driver_install": {
+      const reply = await callWorker<Record<string, unknown>>("call_rpc", {
+        hostId: args.hostId,
+        request: {
+          method: "prompt_gamepad_driver_install",
+          params: {
+            controller_name: args.controllerName ?? null,
+          },
+        },
+        timeoutSecs: 15,
+      });
+      return {
+        status: String(reply?.status ?? "prompted"),
+        driver_ready: Boolean(reply?.driver_ready),
+        backend: String(reply?.backend ?? ""),
+        detail: String(reply?.detail ?? ""),
+      } as unknown as T;
+    }
+
     case "send_remote_text": {
       const utf8 = new TextEncoder().encode(String(args.text ?? ""));
       if (utf8.byteLength > 0 && utf8.byteLength <= 65535) {

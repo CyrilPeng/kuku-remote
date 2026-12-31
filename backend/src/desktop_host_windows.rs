@@ -17730,7 +17730,21 @@ fn dispatch_input_inner(
         KrpInputPacket::NavAction(NavActionCode::Back) => {
             send_blocked |= !send_vk_tap(0x1B);
         }
+        KrpInputPacket::Gamepad {
+            buttons,
+            lx,
+            ly,
+            rx,
+            ry,
+            lt,
+            rt,
+        } => {
+            let _ = crate::gamepad_host::dispatch_virtual_gamepad(
+                *buttons, *lx, *ly, *rx, *ry, *lt, *rt,
+            );
+        }
         KrpInputPacket::ReleaseAll => {
+            crate::gamepad_host::release_all();
             send_blocked |= !release_all_modifiers_with_state(Some(state));
         }
         _ => {}
