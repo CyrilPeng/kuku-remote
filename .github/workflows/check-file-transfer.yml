@@ -1,4 +1,4 @@
-name: Transfer IPC stack check
+name: Transfer queue PR checks
 
 on:
   push:
@@ -17,13 +17,13 @@ env:
 
 jobs:
   verify:
-    name: Measure transfer IPC command futures
+    name: Verify queue commands and PR quality checks
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: e16d41558382bec5239a62818c2983846525a352
+          ref: f44930576e75236fe1fdec7cf460f58ea3f236f2
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -45,30 +45,26 @@ jobs:
             librsvg2-dev libssl-dev pkg-config build-essential nasm libx11-dev \
             libxext-dev libxfixes-dev libxtst-dev libfontconfig1-dev libxkbcommon-dev
       - run: pnpm install --frozen-lockfile
+      - run: pnpm run i18n:check
+      - name: Run transfer, browser and session tests
+        run: >-
+          node --experimental-strip-types --test
+          src/utils/hostSessionScope.test.ts
+          src/utils/transferDevicePicker.test.ts
+          src/utils/bookmarkConnectRouting.test.ts
+          src/utils/fileTransferStore.test.ts
+          src/utils/transferPaths.test.ts
+          src/utils/stageTransferQueue.test.ts
+          src/utils/stageReconnectGuard.test.ts
+          src/utils/stageViewportPreferences.test.ts
+          src/utils/deviceRouteOverride.test.ts
+          src/utils/deviceEndpoints.test.ts
+          src/utils/deviceGrouping.test.ts
+          src/utils/smartClipboard.test.ts
+          src/utils/portMappingAutoConnect.test.ts
       - run: node scripts/fetch-official-plugins.mjs --profile offline-full --strict
       - run: pnpm run build
-      - name: Check new transfers against the existing 1 KiB budget
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          commands = Path("src-tauri/src/commands.rs")
-          rust = commands.read_text()
-          marker = '            ("check_app_update", ret_sz_1::<St, _>'
-          assert rust.count(marker) == 1
-          size_checks = """
-                      (
-                          "control_file_transfer",
-                          ret_sz_3::<tauri::WebviewWindow, _, _, _>(crate::file_transfer::control_file_transfer),
-                      ),
-                      (
-                          "file_transfer_capabilities",
-                          ret_sz_2::<St, _, _>(crate::file_transfer::file_transfer_capabilities),
-                      ),
-          """
-          rust = rust.replace(marker, size_checks + marker, 1)
-          loop = "for &(name, sz) in checks {"
-          assert rust.count(loop) == 1
-          rust = rust.replace(loop,loop + ' println!("{name} = {sz} bytes");')
-          commands.write_text(rust)
-          PY
-          cargo test --locked -p kuku-remote-app --lib tauri_async_command_futures_stay_under_1kb_for_android_ipc_thread -- --nocapture
+        id: build
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --locked
+        if: "!cancelled() && steps.build.outcome == 'success'"
