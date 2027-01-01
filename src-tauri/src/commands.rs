@@ -13599,23 +13599,26 @@ pub fn set_android_auto_pip_state(
                         break;
                     }
                     let pip_active = unsafe { kuku_ios_pip_is_active() != 0 };
-                    let pkt = client.frames.encode_live_packet(last_seq);
-                    if !pkt.is_empty()
-                        && let Some(seq) = extract_pkt_seq(&pkt)
-                    {
-                        last_seq = seq;
-                        if pip_active || last_push.elapsed() >= std::time::Duration::from_millis(250) {
-                            unsafe { kuku_ios_pip_push_packet(pkt.as_ptr(), pkt.len()) };
-                            last_push = std::time::Instant::now();
-                        }
-                        if pip_active {
-                            let _ = client.send_video_ack(kuku_proto::VideoFrameAck {
-                                acked_seq: seq,
-                                flags: 0,
-                                render_delay_ms: 4,
-                                rx_kbps_div8: 0,
-                                jitter_ms: 0,
-                            });
+                    let underlay_active = kuku_remote_backend::ios_underlay_is_active();
+                    if !underlay_active {
+                        let pkt = client.frames.encode_live_packet(last_seq);
+                        if !pkt.is_empty()
+                            && let Some(seq) = extract_pkt_seq(&pkt)
+                        {
+                            last_seq = seq;
+                            if pip_active || last_push.elapsed() >= std::time::Duration::from_millis(250) {
+                                unsafe { kuku_ios_pip_push_packet(pkt.as_ptr(), pkt.len()) };
+                                last_push = std::time::Instant::now();
+                            }
+                            if pip_active {
+                                let _ = client.send_video_ack(kuku_proto::VideoFrameAck {
+                                    acked_seq: seq,
+                                    flags: 0,
+                                    render_delay_ms: 4,
+                                    rx_kbps_div8: 0,
+                                    jitter_ms: 0,
+                                });
+                            }
                         }
                     }
                     tokio::select! {
@@ -13657,6 +13660,44 @@ pub fn set_android_auto_pip_state(
         let _ = (app, state, eligible, width, height, host_id);
         false
     }
+}
+
+#[tauri::command]
+pub fn is_ios_native_video_underlay_supported() -> bool {
+    kuku_remote_backend::ios_native_underlay_supported()
+}
+
+#[tauri::command]
+pub fn set_ios_native_video_state(
+    active: bool,
+    host_id: Option<String>,
+    flush_clear: Option<bool>,
+) -> bool {
+    kuku_remote_backend::ios_underlay_set_active(
+        active,
+        host_id.as_deref(),
+        flush_clear.unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn set_ios_native_video_rect(
+    clip_x: f64,
+    clip_y: f64,
+    clip_w: f64,
+    clip_h: f64,
+    vid_x: f64,
+    vid_y: f64,
+    vid_w: f64,
+    vid_h: f64,
+    rot_deg: i32,
+    stretch: bool,
+    visible: bool,
+) {
+    kuku_remote_backend::ios_underlay_set_rect(
+        clip_x, clip_y, clip_w, clip_h, vid_x, vid_y, vid_w, vid_h, rot_deg, stretch, visible,
+    );
 }
 
 #[tauri::command]

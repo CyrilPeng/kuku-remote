@@ -127,15 +127,19 @@ import {
 import { MfaLoginChallengeDialog } from "./components/TotpTwoFactorPanel";
 import {
   type ActiveVideoCodecKind,
+  computeIosNativeUnderlayRect,
   computeNextHardwareDecodeCapHeight,
   type DualYuv444Planes,
   HardwareH264StreamDecoder,
   type H264CodecSupport,
+  type IosNativeUnderlayRectPayload,
+  isIosNativeUnderlayRectEqual,
   isLegacyIosWebKitUa,
   LEGACY_IOS_DIRECT_TIMER_INTERVAL_MS,
   LEGACY_IOS_DIRECT_TIMER_LATCH_MS,
   LEGACY_IOS_RAF_WATCHDOG_MS,
   LIVE_H264_PACKET_MAGIC,
+  parseNativeRenderedMetaPacket,
   probeWebCodecsH264,
   resolveDecoderHardwareAcceleration,
   shouldEscapeWedgedRafDraw,
@@ -221,6 +225,13 @@ import {
   type WirelessSecondDisplayLaunchParams,
 } from "./utils/secondDisplayEligibility";
 import { WirelessSecondDisplayModal } from "./components/WirelessSecondDisplayModal";
+import {
+  GROUPS_SYNC_EVENT,
+  buildLocalSyncedDeviceGroupsEnvelope,
+  hasLocalDeviceGroupsData,
+  mergeDeviceGroupsFromCloud,
+  type DeviceGroupsSyncEventDetail,
+} from "./utils/deviceGroupsSync";
 import { DeviceDashboard, type DeviceFilterKind } from "./components/DeviceDashboard";
 import { DesktopSplitHome } from "./components/DesktopSplitHome";
 import { shouldExitWallFullscreenOnEscape } from "./utils/workspaceSidebarState";
@@ -574,6 +585,29 @@ import {
 
 type ResolveStreamQualityOptionsWithYuv444 = ResolveStreamQualityOptions;
 
+let iosNativeUnderlaySupportedCache = false;
+let iosNativeUnderlayProbePromise: Promise<boolean> | null = null;
+
+function probeIosNativeUnderlaySupportedOnce(): Promise<boolean> {
+  if (!isIosClient()) {
+    iosNativeUnderlaySupportedCache = false;
+    return Promise.resolve(false);
+  }
+  if (!iosNativeUnderlayProbePromise) {
+    iosNativeUnderlayProbePromise = remoteApi
+      .isIosNativeVideoUnderlaySupported()
+      .then((supported) => {
+        iosNativeUnderlaySupportedCache = Boolean(supported);
+        return iosNativeUnderlaySupportedCache;
+      })
+      .catch(() => {
+        iosNativeUnderlaySupportedCache = false;
+        return false;
+      });
+  }
+  return iosNativeUnderlayProbePromise;
+}
+
 function resolveStreamQualityWireWithYuv444(
   preset: StreamQualityPreset,
   options?: ResolveStreamQualityOptionsWithYuv444
@@ -581,6 +615,9 @@ function resolveStreamQualityWireWithYuv444(
   wirePreset: "auto" | "smooth" | "balanced" | "ultra" | "original";
   maxHeightPx: number | null;
 } {
+  if (iosNativeUnderlaySupportedCache && options?.yuv444) {
+    return resolveStreamQualityWire(preset, { ...options, yuv444: false });
+  }
   return resolveStreamQualityWire(preset, options);
 }
 
@@ -626,7 +663,7 @@ function setRemoteStreamQualityWithYuv444(
     maxHeightPx,
     bitrateKbps,
     dynamicFps,
-    yuv444,
+    iosNativeUnderlaySupportedCache ? false : yuv444,
     dataSaver,
     preferredCodec
   );
@@ -658,6 +695,17 @@ function computeCodecSubscriptionFlags(
   preferVp9: boolean;
   preferredCodec: PreferredVideoCodec;
 } {
+  if (iosNativeUnderlaySupportedCache) {
+    const canH264 = !failed.h264;
+    const canHevc = canH264 && !failed.hevc;
+    if (pref === "h264") {
+      return { preferH264: canH264, preferHevc: false, preferAv1: false, preferVp9: false, preferredCodec: "h264" };
+    }
+    if (pref === "hevc") {
+      return { preferH264: canH264, preferHevc: canHevc, preferAv1: false, preferVp9: false, preferredCodec: "hevc" };
+    }
+    return { preferH264: canH264, preferHevc: canHevc, preferAv1: false, preferVp9: false, preferredCodec: "auto" };
+  }
   const canH264 = Boolean(support && !failed.h264);
   if (decoderMode === "software") {
     // Alt codecs (HEVC/AV1/VP9) have no usable WebCodecs software path on most devices; negotiating
@@ -727,7 +775,7 @@ function resolveRequestedStreamFps(params: {
   iosLegacyCrashCount?: number;
 }): number {
   const { rawDesiredFps, autoFpsActive, dataSaver, transportKind, rttMs } = params;
-  const legacyIos = isLegacyIosWebKitUa();
+  const legacyIos = isLegacyIosWebKitUa() && !iosNativeUnderlaySupportedCache;
   const crashCount = params.iosLegacyCrashCount ?? iosWebcontentCrashCountCache;
   if (legacyIos && crashCount >= 1) {
     return Math.min(rawDesiredFps, 30);
@@ -1080,6 +1128,8 @@ export default function App() {
   const powerWebhookSyncNeedsUnlockRef = useRef<boolean>(false);
   powerWebhookSyncNeedsUnlockRef.current = powerWebhookSyncNeedsUnlock;
   const applyingRemotePowerWebhookRef = useRef<boolean>(false);
+  const applyingRemoteDeviceGroupsRef = useRef<boolean>(false);
+  const initialDeviceGroupsBackfillUserRef = useRef<string>("");
   const lastMergedPowerWebhookTsRef = useRef<number>(0);
   const localPowerWebhookOptOutRef = useRef<boolean>(
     typeof window !== "undefined" &&
@@ -1261,7 +1311,8 @@ export default function App() {
         relayEnvelope,
         portMappingEnvelope,
         sessionPrefsEnvelope,
-        powerWebhooksEnvelope
+        powerWebhooksEnvelope,
+        buildLocalSyncedDeviceGroupsEnvelope()
       );
       lastAppliedCloudPrefsRef.current = json;
       const nextAcc = await remoteApi.updateAccountProfile({ clientPrefsJson: json });
@@ -1830,6 +1881,16 @@ export default function App() {
   videoDecoderModeRef.current = videoDecoderMode;
   const iosWebcontentCrashCountRef = useRef<number>(iosWebcontentCrashCountCache);
   const iosCrashBreakerLoggedCountRef = useRef<number>(0);
+  const [iosNativeVideoUnderlaySupported, setIosNativeVideoUnderlaySupported] = useState<boolean>(
+    () => iosNativeUnderlaySupportedCache
+  );
+  const iosNativeUnderlaySupportedRef = useRef<boolean>(iosNativeVideoUnderlaySupported);
+  iosNativeUnderlaySupportedRef.current = iosNativeVideoUnderlaySupported;
+  const [iosNativeUnderlayRgbaFallback, setIosNativeUnderlayRgbaFallback] = useState<boolean>(false);
+  const iosNativeUnderlayActiveRef = useRef<boolean>(false);
+  const iosNativeUnderlayLastRectRef = useRef<IosNativeUnderlayRectPayload | null>(null);
+  const iosNativeUnderlayRectRafRef = useRef<number>(0);
+  const syncIosNativeUnderlayRectRef = useRef<((force?: boolean) => void) | null>(null);
   const [localCodecSupport, setLocalCodecSupport] = useState<H264CodecSupport | null>(null);
   const [liveYuv444, setLiveYuv444] = useState<boolean>(false);
   const [hybridGfxEnabled, setHybridGfxEnabled] = useState<boolean>(() => {
@@ -3243,6 +3304,16 @@ export default function App() {
         setSessionPrefsSyncEnabled(false);
         setSessionPrefsSyncPassphraseState(null);
         lastMergedSessionPrefsTsRef.current = 0;
+        initialDeviceGroupsBackfillUserRef.current = "";
+      } else if (account.trust_mode !== "temporary" && !raw) {
+        const userKey = account.email || account.device_id || "signed_in";
+        if (
+          initialDeviceGroupsBackfillUserRef.current !== userKey &&
+          hasLocalDeviceGroupsData()
+        ) {
+          initialDeviceGroupsBackfillUserRef.current = userKey;
+          scheduleCloudPrefsUpload();
+        }
       }
       return;
     }
@@ -3266,6 +3337,19 @@ export default function App() {
       if (changedLocal) {
         saveDeviceUserMetaMap(merged, { silentEvent: true });
         setDeviceMetaMap(merged);
+      }
+    }
+    {
+      applyingRemoteDeviceGroupsRef.current = true;
+      let shouldPushGroups = false;
+      try {
+        const groupSyncRes = mergeDeviceGroupsFromCloud(remotePrefs.deviceGroups);
+        shouldPushGroups = groupSyncRes.shouldPushToCloud;
+      } finally {
+        applyingRemoteDeviceGroupsRef.current = false;
+      }
+      if (shouldPushGroups) {
+        scheduleCloudPrefsUpload();
       }
     }
 
@@ -3505,9 +3589,12 @@ export default function App() {
     })();
   }, [
     account?.client_prefs_json,
+    account?.device_id,
+    account?.email,
     account?.signed_in,
     account?.trust_mode,
     deviceMetaMap,
+    scheduleCloudPrefsUpload,
     setDeviceMetaMap,
     themePrefs.updatedAtMs,
   ]);
@@ -3650,7 +3737,14 @@ export default function App() {
         scheduleCloudPrefsUpload();
       }
     };
+    const onDeviceGroupsDirty = (ev: Event) => {
+      const detail = (ev as CustomEvent<DeviceGroupsSyncEventDetail>).detail;
+      if (detail?.kind !== "groups") return;
+      if (detail?.source === "remote" || applyingRemoteDeviceGroupsRef.current) return;
+      scheduleCloudPrefsUpload();
+    };
     window.addEventListener(DEVICE_POWER_WEBHOOK_EVENT, onPowerWebhookDirty);
+    window.addEventListener(GROUPS_SYNC_EVENT, onDeviceGroupsDirty);
     window.addEventListener(THEME_V2_SYNC_EVENT, onThemeV2Sync);
     window.addEventListener(STAGE_PREFS_SYNC_EVENT, onStagePrefsSync);
     window.addEventListener(STAGE_DISPLAY_PREFS_SYNC_EVENT, onStageDisplayPrefsSync);
@@ -3661,6 +3755,7 @@ export default function App() {
     return () => {
       window.removeEventListener("storage", onStorage);
       window.removeEventListener(DEVICE_POWER_WEBHOOK_EVENT, onPowerWebhookDirty);
+      window.removeEventListener(GROUPS_SYNC_EVENT, onDeviceGroupsDirty);
       window.removeEventListener(THEME_V2_SYNC_EVENT, onThemeV2Sync);
       window.removeEventListener(STAGE_PREFS_SYNC_EVENT, onStagePrefsSync);
       window.removeEventListener(STAGE_DISPLAY_PREFS_SYNC_EVENT, onStageDisplayPrefsSync);
@@ -6103,33 +6198,43 @@ export default function App() {
     void refreshHosts();
     void remoteApi.getBuildFlavorInfo().then(setFlavorInfo).catch(() => {});
     void remoteApi.getRemoteFrameWsPort().catch(() => {});
-    if (isLegacyIosWebKitUa()) {
-      const fetchCrashCount = (
-        remoteApi as { getIosWebcontentCrashCount?: () => Promise<number> }
-      ).getIosWebcontentCrashCount;
-      if (typeof fetchCrashCount === "function") {
-        void fetchCrashCount()
-          .then((count) => {
-            const safeCount =
-              typeof count === "number" && Number.isFinite(count) && count > 0
-                ? Math.floor(count)
-                : 0;
-            iosWebcontentCrashCountCache = Math.max(iosWebcontentCrashCountCache, safeCount);
-            iosWebcontentCrashCountRef.current = iosWebcontentCrashCountCache;
-            if (safeCount >= 2) {
-              h264RuntimeFailedRef.current = true;
-              if (iosCrashBreakerLoggedCountRef.current < safeCount) {
-                iosCrashBreakerLoggedCountRef.current = safeCount;
-                logDiag(
-                  "warn",
-                  "video.decoder",
-                  `iOS < 17 WebContent crash breaker active (crashes=${safeCount}) -> forcing 720p safe mode`
-                );
-              }
-            }
-          })
-          .catch(() => {});
-      }
+    if (isIosClient()) {
+      void probeIosNativeUnderlaySupportedOnce().then((supported) => {
+        iosNativeUnderlaySupportedRef.current = supported;
+        setIosNativeVideoUnderlaySupported(supported);
+        if (supported) {
+          h264RuntimeFailedRef.current = false;
+          return;
+        }
+        if (isLegacyIosWebKitUa()) {
+          const fetchCrashCount = (
+            remoteApi as { getIosWebcontentCrashCount?: () => Promise<number> }
+          ).getIosWebcontentCrashCount;
+          if (typeof fetchCrashCount === "function") {
+            void fetchCrashCount()
+              .then((count) => {
+                const safeCount =
+                  typeof count === "number" && Number.isFinite(count) && count > 0
+                    ? Math.floor(count)
+                    : 0;
+                iosWebcontentCrashCountCache = Math.max(iosWebcontentCrashCountCache, safeCount);
+                iosWebcontentCrashCountRef.current = iosWebcontentCrashCountCache;
+                if (safeCount >= 2 && !iosNativeUnderlaySupportedRef.current) {
+                  h264RuntimeFailedRef.current = true;
+                  if (iosCrashBreakerLoggedCountRef.current < safeCount) {
+                    iosCrashBreakerLoggedCountRef.current = safeCount;
+                    logDiag(
+                      "warn",
+                      "video.decoder",
+                      `iOS < 17 WebContent crash breaker active (crashes=${safeCount}) -> forcing 720p safe mode`
+                    );
+                  }
+                }
+              })
+              .catch(() => {});
+          }
+        }
+      });
     }
     if (isStandaloneSession) {
       void remoteApi
@@ -12566,6 +12671,151 @@ export default function App() {
     (windowView.kind === "vm" ||
       Boolean(standaloneReq) ||
       (windowView.kind === "main" && (activeSection === "stage" || miniPipOpen)));
+
+  useEffect(() => {
+    setIosNativeUnderlayRgbaFallback(false);
+  }, [activeHostId, activeTargetId]);
+
+  const iosNativeUnderlayWantActive =
+    iosNativeVideoUnderlaySupported &&
+    !iosNativeUnderlayRgbaFallback &&
+    streamShouldRun &&
+    windowView.kind === "main" &&
+    activeSection === "stage" &&
+    Boolean(activeHostId && activeHostConnected && activeTarget && activeTarget.status !== "stopped");
+  const iosNativeUnderlayShowingVideo = iosNativeUnderlayWantActive && hasFirstFrame;
+
+  useEffect(() => {
+    if (!iosNativeUnderlayWantActive || !activeHostId) {
+      if (iosNativeUnderlayActiveRef.current) {
+        iosNativeUnderlayActiveRef.current = false;
+        iosNativeUnderlayLastRectRef.current = null;
+        if (typeof document !== "undefined") {
+          delete document.documentElement.dataset.iosNativeUnderlay;
+        }
+        void remoteApi.setIosNativeVideoState(false, null, true);
+      }
+      return;
+    }
+    iosNativeUnderlayActiveRef.current = true;
+    iosNativeUnderlayLastRectRef.current = null;
+    void remoteApi.setIosNativeVideoState(true, activeHostId, false);
+    const onUnload = () => {
+      iosNativeUnderlayActiveRef.current = false;
+      iosNativeUnderlayLastRectRef.current = null;
+      if (typeof document !== "undefined") {
+        delete document.documentElement.dataset.iosNativeUnderlay;
+      }
+      void remoteApi.setIosNativeVideoState(false, null, true);
+    };
+    window.addEventListener("pagehide", onUnload);
+    window.addEventListener("beforeunload", onUnload);
+    return () => {
+      window.removeEventListener("pagehide", onUnload);
+      window.removeEventListener("beforeunload", onUnload);
+      iosNativeUnderlayActiveRef.current = false;
+      iosNativeUnderlayLastRectRef.current = null;
+      if (typeof document !== "undefined") {
+        delete document.documentElement.dataset.iosNativeUnderlay;
+      }
+      void remoteApi.setIosNativeVideoState(false, null, true);
+    };
+  }, [iosNativeUnderlayWantActive, activeHostId, activeTargetId]);
+
+  useEffect(() => {
+    if (typeof document !== "undefined") {
+      if (iosNativeUnderlayShowingVideo) {
+        document.documentElement.dataset.iosNativeUnderlay = "1";
+      } else {
+        delete document.documentElement.dataset.iosNativeUnderlay;
+      }
+    }
+    if (!iosNativeUnderlayWantActive) {
+      syncIosNativeUnderlayRectRef.current = null;
+      if (iosNativeUnderlayRectRafRef.current) {
+        cancelAnimationFrame(iosNativeUnderlayRectRafRef.current);
+        iosNativeUnderlayRectRafRef.current = 0;
+      }
+      return;
+    }
+
+    const pushRectNow = (force = false) => {
+      if (!iosNativeUnderlayActiveRef.current) return;
+      const wrapEl = stageWrapRef.current;
+      const canvasEl = canvasRef.current;
+      const nextRect = computeIosNativeUnderlayRect({
+        clipRect: wrapEl ? wrapEl.getBoundingClientRect() : null,
+        vidRect: canvasEl ? canvasEl.getBoundingClientRect() : null,
+        rotDeg: cssRotated90Ref.current,
+        stretch: canvasEl?.dataset.fitFill === "1",
+        visible: iosNativeUnderlayShowingVideo,
+      });
+      if (!force && isIosNativeUnderlayRectEqual(iosNativeUnderlayLastRectRef.current, nextRect, 0.5)) {
+        return;
+      }
+      iosNativeUnderlayLastRectRef.current = nextRect;
+      void remoteApi.setIosNativeVideoRect(nextRect);
+    };
+
+    const scheduleSyncRect = (force = false) => {
+      if (force) {
+        if (iosNativeUnderlayRectRafRef.current) {
+          cancelAnimationFrame(iosNativeUnderlayRectRafRef.current);
+          iosNativeUnderlayRectRafRef.current = 0;
+        }
+        pushRectNow(true);
+        return;
+      }
+      if (iosNativeUnderlayRectRafRef.current) return;
+      iosNativeUnderlayRectRafRef.current = requestAnimationFrame(() => {
+        iosNativeUnderlayRectRafRef.current = 0;
+        pushRectNow(false);
+      });
+    };
+
+    syncIosNativeUnderlayRectRef.current = scheduleSyncRect;
+    scheduleSyncRect(true);
+    const settleTimer = window.setTimeout(() => scheduleSyncRect(false), 120);
+
+    const onResize = () => scheduleSyncRect(false);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("orientationchange", onResize);
+    const vv = window.visualViewport;
+    vv?.addEventListener("resize", onResize);
+    vv?.addEventListener("scroll", onResize);
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => scheduleSyncRect(false));
+      if (stageWrapRef.current) ro.observe(stageWrapRef.current);
+      if (canvasRef.current) ro.observe(canvasRef.current);
+    }
+
+    return () => {
+      window.clearTimeout(settleTimer);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("orientationchange", onResize);
+      vv?.removeEventListener("resize", onResize);
+      vv?.removeEventListener("scroll", onResize);
+      ro?.disconnect();
+      if (iosNativeUnderlayRectRafRef.current) {
+        cancelAnimationFrame(iosNativeUnderlayRectRafRef.current);
+        iosNativeUnderlayRectRafRef.current = 0;
+      }
+      if (syncIosNativeUnderlayRectRef.current === scheduleSyncRect) {
+        syncIosNativeUnderlayRectRef.current = null;
+      }
+    };
+  }, [
+    iosNativeUnderlayWantActive,
+    iosNativeUnderlayShowingVideo,
+    streamStats.w,
+    streamStats.h,
+    cssRotated90,
+    keyboardInsetPx,
+    softKeyboardVisible,
+    viewport,
+  ]);
   const [unlockPair, setUnlockPair] = useState<{ host: string; key: string } | null>(null);
   const [unlockIdentitySettledHost, setUnlockIdentitySettledHost] = useState<string | null>(null);
   const desktopUnlockStage =
@@ -13240,7 +13490,11 @@ export default function App() {
         const curTransport =
           liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind;
         const legacyIosCrashClamp =
-          isLegacyIosWebKitUa() && iosWebcontentCrashCountRef.current >= 1 ? 720 : null;
+          isLegacyIosWebKitUa() &&
+          !iosNativeUnderlaySupportedRef.current &&
+          iosWebcontentCrashCountRef.current >= 1
+            ? 720
+            : null;
         if (legacyIosCrashClamp !== null) {
           const prevCap = hwDecodeMaxHeightCapRef.current[activeHostId] ?? null;
           if (prevCap == null || prevCap > legacyIosCrashClamp) {
@@ -14513,6 +14767,7 @@ export default function App() {
           const targetMediaCaps = targetObjForCaps?.capabilities?.media;
           if (
             hybridGfxEnabledRef.current &&
+            !iosNativeUnderlaySupportedRef.current &&
             (targetMediaCaps?.supports_hybrid_gfx_v1 || targetMediaCaps?.supports_pure_tile_lite)
           ) {
             const canUseHybridVideo =
@@ -14614,7 +14869,7 @@ export default function App() {
           : 0;
       iosWebcontentCrashCountCache = Math.max(iosWebcontentCrashCountCache, safeCount);
       iosWebcontentCrashCountRef.current = iosWebcontentCrashCountCache;
-      if (!isIosLegacyRaf) return;
+      if (!isIosLegacyRaf || iosNativeUnderlaySupportedRef.current) return;
       const effectiveCrashes = iosWebcontentCrashCountRef.current;
       if (effectiveCrashes >= 1) {
         const prevCap = hwDecodeMaxHeightCapRef.current[activeHostId] ?? null;
@@ -14686,34 +14941,64 @@ export default function App() {
       }
     };
 
-    if (h264CodecRef.current !== null) {
-      const support = h264CodecRef.current;
-      if (isIosLegacyRaf) {
-        void queryIosLegacyCrashCount().then((crashes) => {
-          if (cancelled) return;
-          applyIosLegacyCrashBreakerOnConnect(crashes);
-          startInitialCodecAndSubscribe(support);
-        });
-      } else {
-        codecProbePending = false;
-        if (!h264RuntimeFailedRef.current) {
-          ensureH264Decoder(support);
-        } else {
-          setActiveCodecLabel("RGB565-Fast");
-        }
-        const initialTargetId = activeTargetIdRef.current;
-        if (initialTargetId) {
-          dispatchStreamSubscribeForTarget(initialTargetId, false);
-        }
+    const startNativeUnderlaySubscribe = () => {
+      if (cancelled) return;
+      codecProbePending = false;
+      h264RuntimeFailedRef.current = false;
+      preProbeH264Queue.length = 0;
+      setActiveCodecLabel("H.264 (Native)");
+      const initialTargetId = activeTargetIdRef.current;
+      if (initialTargetId) {
+        dispatchStreamSubscribeForTarget(initialTargetId, false);
       }
-    } else {
-      void Promise.all([probeWebCodecsH264(), queryIosLegacyCrashCount()]).then(
-        ([support, crashes]) => {
-          if (cancelled) return;
-          applyIosLegacyCrashBreakerOnConnect(crashes);
-          startInitialCodecAndSubscribe(support);
+    };
+
+    const startCodecBootstrap = () => {
+      if (cancelled) return;
+      if (iosNativeUnderlaySupportedRef.current) {
+        startNativeUnderlaySubscribe();
+        return;
+      }
+      if (h264CodecRef.current !== null) {
+        const support = h264CodecRef.current;
+        if (isIosLegacyRaf) {
+          void queryIosLegacyCrashCount().then((crashes) => {
+            if (cancelled) return;
+            applyIosLegacyCrashBreakerOnConnect(crashes);
+            startInitialCodecAndSubscribe(support);
+          });
+        } else {
+          codecProbePending = false;
+          if (!h264RuntimeFailedRef.current) {
+            ensureH264Decoder(support);
+          } else {
+            setActiveCodecLabel("RGB565-Fast");
+          }
+          const initialTargetId = activeTargetIdRef.current;
+          if (initialTargetId) {
+            dispatchStreamSubscribeForTarget(initialTargetId, false);
+          }
         }
-      );
+      } else {
+        void Promise.all([probeWebCodecsH264(), queryIosLegacyCrashCount()]).then(
+          ([support, crashes]) => {
+            if (cancelled) return;
+            applyIosLegacyCrashBreakerOnConnect(crashes);
+            startInitialCodecAndSubscribe(support);
+          }
+        );
+      }
+    };
+
+    if (isIosClient() && !iosNativeUnderlaySupportedRef.current) {
+      void probeIosNativeUnderlaySupportedOnce().then((supported) => {
+        if (cancelled) return;
+        iosNativeUnderlaySupportedRef.current = supported;
+        setIosNativeVideoUnderlaySupported(supported);
+        startCodecBootstrap();
+      });
+    } else {
+      startCodecBootstrap();
     }
 
     let bwWindowStart = performance.now();
@@ -14725,9 +15010,12 @@ export default function App() {
     let bwPacketCount = 0;
     let lastPktArriveAt = 0;
     let expectedGapMs = 0;
+    let lastReportedNativeCodecLabel = "";
     const enqueueBuffer = (buf: ArrayBuffer) => {
       if (cancelled) return;
-      remoteApi.recordSessionTraffic(activeHostId, buf.byteLength);
+      const nativeMeta = parseNativeRenderedMetaPacket(buf);
+      const effectiveByteLen = nativeMeta ? 20 + nativeMeta.origPayloadLen : buf.byteLength;
+      remoteApi.recordSessionTraffic(activeHostId, effectiveByteLen);
       const nowPerf = performance.now();
       const bwElapsed = nowPerf - bwWindowStart;
       if (bwElapsed >= 1000) {
@@ -14754,7 +15042,11 @@ export default function App() {
           lastGfxDiagAt = nowPerf;
           const avgTileKbps = Math.round((gfxTenSecTileBytes * 8) / gfxElapsed);
           gfxTenSecTileBytes = 0;
-          if (hybridGfxEnabledRef.current && !sessionHybridBlockedRef.current) {
+          if (
+            hybridGfxEnabledRef.current &&
+            !iosNativeUnderlaySupportedRef.current &&
+            !sessionHybridBlockedRef.current
+          ) {
             const snap = (renderer ?? activeRendererRef.current)?.takeHybridDiagSnapshot(true);
             if (
               snap &&
@@ -14776,12 +15068,14 @@ export default function App() {
         bwPacketCount = 0;
         bwWindowStart = nowPerf;
       }
-      bwUiBytes += buf.byteLength;
+      bwUiBytes += effectiveByteLen;
       const isTilePatchPkt =
+        !nativeMeta &&
         buf.byteLength >= 22 &&
         new DataView(buf).getUint32(0, true) === LIVE_TILE_PATCH_MAGIC;
       const isVideoPkt =
-        buf.byteLength > 20 && !isRemoteAudioPacket(buf) && !isTilePatchPkt;
+        Boolean(nativeMeta) ||
+        (buf.byteLength > 20 && !isRemoteAudioPacket(buf) && !isTilePatchPkt);
       if (isVideoPkt) {
         // Post-anchor active-burst goodput:
         // The first frame arriving after a static-desktop idle pause (`gap > 400ms` or `lastPktArriveAt == 0`)
@@ -14792,7 +15086,7 @@ export default function App() {
         if (lastPktArriveAt > 0) {
           const gap = nowPerf - lastPktArriveAt;
           if (gap <= 400) {
-            bwWindowBytes += buf.byteLength;
+            bwWindowBytes += effectiveByteLen;
             bwPacketCount += 1;
             bwActiveElapsedMs += Math.max(1, gap);
           }
@@ -15135,6 +15429,29 @@ export default function App() {
         }
         return;
       }
+      if (nativeMeta) {
+        lastVideoPacketAt = nowPerf;
+        lastFrameAt = nowPerf;
+        const seq = nativeMeta.seq;
+        if (
+          seq > lastRxH264SeqRef.current ||
+          (seq <= 4 && lastRxH264SeqRef.current > 16)
+        ) {
+          lastRxH264SeqRef.current = seq;
+        }
+        if (seq > lastSeqRef.current || (seq <= 4 && lastSeqRef.current > 16)) {
+          lastSeqRef.current = seq;
+        }
+        const nextLabel = nativeMeta.isHevc ? "HEVC / H.265 (Native)" : "H.264 (Native)";
+        if (lastReportedNativeCodecLabel !== nextLabel) {
+          lastReportedNativeCodecLabel = nextLabel;
+          setActiveCodecLabel(nextLabel);
+          setLiveYuv444(false);
+        }
+        notifyFrameAlive();
+        recordFrameDelivered(nativeMeta.width, nativeMeta.height);
+        return;
+      }
       if (!subscribeDispatched || buf.byteLength < 12) return;
       const dv = new DataView(buf);
       if (buf.byteLength > 20 && dv.getUint32(0, true) === LIVE_H264_PACKET_MAGIC) {
@@ -15185,6 +15502,15 @@ export default function App() {
       }
       if (buf.byteLength > 20) {
         lastVideoPacketAt = nowPerf;
+      }
+      if (iosNativeUnderlayActiveRef.current) {
+        iosNativeUnderlayActiveRef.current = false;
+        iosNativeUnderlayLastRectRef.current = null;
+        if (typeof document !== "undefined") {
+          delete document.documentElement.dataset.iosNativeUnderlay;
+        }
+        setIosNativeUnderlayRgbaFallback(true);
+        void remoteApi.setIosNativeVideoState(false, null, true);
       }
       pendingBuf = buf;
       scheduleDrawLatest(nowPerf);
@@ -19696,7 +20022,7 @@ export default function App() {
           void remoteApi.setRemoteHybridGfxMode(hostId, tid, false, true).catch(() => {});
         }
       });
-      if (hostId && tid) {
+      if (hostId && tid && !iosNativeUnderlaySupportedRef.current) {
         const targetMediaCaps = (activeTarget ?? activeTargetObjRef.current)?.capabilities?.media;
         const canUseHybridVideo =
           Boolean(targetMediaCaps?.supports_hybrid_gfx_v1) && !h264RuntimeFailedRef.current;
@@ -19772,6 +20098,7 @@ export default function App() {
       !activeHostId ||
       !activeTargetId ||
       !hybridGfxEnabled ||
+      iosNativeVideoUnderlaySupported ||
       !activeTargetSupportsHybrid ||
       liveHybridGfxActive ||
       sessionHybridBlockedRef.current ||
@@ -19999,7 +20326,11 @@ export default function App() {
           if (!sameActiveSession) {
             return undefined;
           }
-          if (hybridGfxEnabledRef.current && !sessionHybridBlockedRef.current) {
+          if (
+            hybridGfxEnabledRef.current &&
+            !iosNativeUnderlaySupportedRef.current &&
+            !sessionHybridBlockedRef.current
+          ) {
             const targetMediaCaps = (
               activeTarget.capabilities?.media
                 ? activeTarget
@@ -24092,6 +24423,7 @@ export default function App() {
         if (stageTransformDomRef.current && !stageMetricsRef.current) {
           applyLayoutBoxZoomToElement(stageTransformDomRef.current, nextVp);
         }
+        syncIosNativeUnderlayRectRef.current?.();
         if (
           commitState ||
           !stageTransformDomRef.current ||
@@ -26175,6 +26507,33 @@ export default function App() {
       captureStageSnapshot: async (opts) => {
         const src = canvasRef.current;
         if (!src || src.width === 0 || src.height === 0) {
+          if (
+            iosNativeUnderlayActiveRef.current &&
+            activeHostIdRef.current &&
+            activeTargetIdRef.current
+          ) {
+            const maxW = Math.max(120, Math.min(1920, opts.maxWidth ?? 720));
+            const dataUrl = await remoteApi.captureTargetThumbnail(
+              activeHostIdRef.current,
+              activeTargetIdRef.current,
+              maxW
+            );
+            if (dataUrl && dataUrl.trim().length > 0) {
+              const dims = streamDimsRef.current;
+              const w = dims.w > 0 ? Math.min(dims.w, maxW) : maxW;
+              const h =
+                dims.w > 0 && dims.h > 0
+                  ? Math.max(1, Math.round((w * dims.h) / dims.w))
+                  : Math.max(1, Math.round((w * 9) / 16));
+              return {
+                dataUrl,
+                width: w,
+                height: h,
+                format: dataUrl.startsWith("data:image/png") ? "image/png" : "image/jpeg",
+                capturedAtMs: Date.now(),
+              };
+            }
+          }
           throw new Error("active stage canvas is empty");
         }
         const maxW = Math.max(120, Math.min(1920, opts.maxWidth ?? 720));

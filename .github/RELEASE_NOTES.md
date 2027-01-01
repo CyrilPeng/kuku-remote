@@ -1,23 +1,23 @@
-# KuKu Remote `v0.1.9.064` (2026-12-31)
+# KuKu Remote `v0.1.9.065` (2027-01-01)
 
-**Complete 21/21 Windows NVENC SEH trampolines and thread-scoped VEH suppression, Auto-detect root vs rootless privileges in Linux headless installer and fix silent user-mode offline & Deduplicate custom-grouped devices in desktop sidebar and nest them under My Devices**  
-*补齐 Windows NVENC 全量 21 处 SEH 异常兜底与 VEH 线程抑制、Linux 无头服务器安装脚本自动识别 root / 非 root 权限并修复非管理员秒离线与修复桌面端左侧自定义分组设备重复显示并统一收纳至「我的设备」折叠区*
+**Fix iOS < 17 native AVSampleBufferDisplayLayer video underlay & Ubuntu Wayland EI/D-Bus pointer drag/click & Multi-Device Cloud Sync for Device Groups & Mobile Inline Grouped View**  
+*修复 iOS 16 原生硬件视频渲染底层与 Ubuntu Wayland 鼠标拖拽/点击异常、设备分组多端实时云同步与移动端全部设备内联分组展示*
 
 ### 🐛 Bug Fixes
-- **`windows-nvenc`**: Fixed the v0.1.9.062 nvEncodeAPI64.dll+0x24230 initialization SEH crash (crash_03befead) by wrapping all 8 remaining init/query/error NVENC FFI calls in MSVC __try/__except trampolines (21/21 full coverage) and adding a lock-free thread-scoped first-chance VEH suppression guard in kuku-proto so caught driver faults never leave phantom crash signal files while preserving unhandled crash reporting.
-- **`linux-install`**: Unified Headless Server and Rootless UI modes across KuKu Remote and the web portal into a single auto-detecting command (removing hardcoded sudo); updated install-linux.sh / install.sh to auto-detect root or passwordless sudo and fall back seamlessly to rootless user-mode for non-root users, with loginctl linger checks, detached background daemon fallback when linger or systemd is unavailable, explicit --data-dir consistency, and post-start liveness verification with journal/log diagnostics.
-- **`ui-sidebar`**: Fixed custom-grouped devices appearing duplicated across My Devices, Virtual Devices, and Recent/Saved in the desktop sidebar: added partitionSidebarCustomGroups deduplication with unique device totals, nested custom groups and Ungrouped under My Devices with collapse clipping CSS, added proHome.subgroupUngrouped across 10 locales, and added 5 unit tests.
+- **`ios,linux-wayland`**: Route iOS < 17 live H.264/HEVC video through native AVSampleBufferDisplayLayer underlay with 24-byte metadata frames to bypass iOS 16.4 WebKit WebCodecs stalls and WebContentProcess crashes; fix GNOME 46 Mutter Wayland libei split pointer-abs/button device selection, redundant click motion/duplicate-timestamp frames, and D-Bus fallback motion coalescing/button drops affecting apps like motty.
+
+### ✨ Improvements & Architecture
+- **`kuku-remote`**: 1. Added real-time multi-device cloud sync for custom device groups and per-device group assignments via account client_prefs_json with LWW + tombstone conflict resolution and automatic backfill of existing local groups. 2. Updated mobile 'All Devices' view to display collapsible custom group folders inline alongside a deduplicated 'Ungrouped' section, matching desktop sidebar behavior without requiring filter switching.
 
 ### 📋 中文更新说明
-- **[修复 · `windows-nvenc`]** 修复 v0.1.9.062 上报的 nvEncodeAPI64.dll+0x24230 初始化阶段 SEH 崩溃（crash_03befead）：补齐 nvenc_seh.c 对全部 8 个遗漏初始化/查询/报错 FFI 的 MSVC __try/__except 跳板包裹（全量 21/21 覆盖），并在 kuku-proto 崩溃守护中新增无锁线程级 First-Chance VEH 抑制守卫，杜绝已拦截驱动异常残留假崩溃信号文件且保持真实未处理崩溃完整上报。
-- **[修复 · `linux-install`]** 统一客户端与官网的「无头服务器」与「免 sudo 用户态」入口为单一自动适配命令（移除无头命令硬编码 sudo）；install.sh 自动检测 root / 免密 sudo 并在普通非 root 环境下自动切换用户态部署；新增 loginctl linger 检测、无 linger/无 systemd 时自动切换后台脱离守护进程、显式 --data-dir 对齐及启动后存活校验与失败日志输出，根治非管理员运行后上线秒离线且无报错问题。
-- **[修复 · `ui-sidebar`]** 修复桌面端左侧设备栏中已加入自定义分组的设备在外层「我的设备」「虚拟设备」「最近/已保存」中重复显示的问题：新增 partitionSidebarCustomGroups 纯函数去重并按唯一设备计数，将自定义分组与「未分组」统一收纳进「我的设备」折叠层级，补齐折叠防穿透样式、10 语种 proHome.subgroupUngrouped 文案及 5 组边界单测。
+- **[修复 · `ios,linux-wayland`]** iOS < 17 改用复用自画中画的原生 AVSampleBufferDisplayLayer 硬件视频底层与 24 字节元数据帧，绕过 iOS 16.4 WebKit WebCodecs 7–16 秒解码失败与 WebContentProcess 白屏崩溃；修复 Ubuntu 24 GNOME 46 Mutter Wayland 下 libei 指针移动与按键跨虚拟设备分裂、多余同时间戳 frame 及 D-Bus 兜底无合并丢按键导致的 motty 等应用按钮点不动与拖窗卡顿。
+- **[优化 · `kuku-remote`]** 1. 新增自定义设备分组多端云同步（通过账号 client_prefs_json 实时同步分组创建/重命名/删除墓碑与设备归属关系，支持多端并发 LWW 合并与本地历史分组自动补传）；2. 移动端「全部设备」视图直接内联展示可折叠分组目录及「未分组」目录，已分组设备不再重复平铺在外层列表中，与桌面端交互逻辑保持一致。
 
 ### 📦 Official Build Artifacts & Verification
 
 - **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`
-- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.064-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
-- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.064-x64.dmg`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
+- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.065-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
+- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.065-x64.dmg`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
 - **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, static `kuku-remote-agent-*`, `kuku-linux-*`
 - **Android (`arm64-v8a`, fixed release keystore SHA-256)**: `full`, `controller`, `agent` APKs
 - **iOS / iPadOS 14+ (`arm64`)**: `KuKu-Remote-ios-arm64-unsigned.ipa`

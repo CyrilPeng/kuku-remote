@@ -3578,6 +3578,9 @@ fn run_gui_app() {
                 unsafe {
                     kuku_ios_configure_audio_session();
                 }
+                kuku_remote::frame_ws::register_native_h264_sink(
+                    kuku_remote_backend::ios_underlay_frame_ws_sink,
+                );
             }
             #[cfg(mobile)]
             {
@@ -4413,6 +4416,9 @@ fn run_gui_app() {
             commands::decode_qr_rgba_frame,
             commands::set_android_auto_pip_state,
             commands::enter_android_pip_mode,
+            commands::is_ios_native_video_underlay_supported,
+            commands::set_ios_native_video_state,
+            commands::set_ios_native_video_rect,
             commands::set_mobile_screen_orientation,
             commands::set_mobile_immersive_system_bars,
             cloud_commands::check_app_update,
