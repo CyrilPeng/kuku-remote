@@ -5,6 +5,7 @@ All notable bug fixes, enhancements, and release notes are documented in this fi
 ## [Unreleased]
 
 ### Test builds
+- **[检查 · CI]** 对比上游 a0c2b19 和传输队列分支 e16d415 的工作区测试、Clippy、国际化和前端构建，并运行传输与会话回归测试。
 - **[检查 · CI]** 使用相同的 Ubuntu 环境对比上游 0e08e31 和文件传输分支 1ac01d6 的全部 Rust 工作区测试结果。
 - **[检查 · CI]** 在临时分支对文件传输 PR 的提交 1ac01d6 执行 Rust 工作区检查、前端构建和传输回归测试。
 

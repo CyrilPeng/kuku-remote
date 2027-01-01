@@ -1,4 +1,4 @@
-name: Compare file transfer and upstream workspace tests
+name: Transfer queue PR checks
 
 on:
   push:
@@ -17,15 +17,15 @@ env:
 
 jobs:
   verify:
-    name: Workspace tests (${{ matrix.source }})
+    name: Transfer queue checks (${{ matrix.source }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - source: upstream
-            commit: 0e08e3160bb4a1c1aa89e83e77579a4aa24571f2
-          - source: file-transfer
-            commit: 1ac01d6df5b830877de458f07a27e1d9d247c928
+            commit: a0c2b1937689417d6e59ffc1406adfd283e8d83d
+          - source: transfer-queue
+            commit: e16d41558382bec5239a62818c2983846525a352
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -53,6 +53,27 @@ jobs:
             librsvg2-dev libssl-dev pkg-config build-essential nasm libx11-dev \
             libxext-dev libxfixes-dev libxtst-dev libfontconfig1-dev libxkbcommon-dev
       - run: pnpm install --frozen-lockfile
+      - run: pnpm run i18n:check
+      - name: Run transfer, browser and session tests
+        if: matrix.source == 'transfer-queue'
+        run: >-
+          node --experimental-strip-types --test
+          src/utils/hostSessionScope.test.ts
+          src/utils/transferDevicePicker.test.ts
+          src/utils/bookmarkConnectRouting.test.ts
+          src/utils/fileTransferStore.test.ts
+          src/utils/transferPaths.test.ts
+          src/utils/stageTransferQueue.test.ts
+          src/utils/stageReconnectGuard.test.ts
+          src/utils/stageViewportPreferences.test.ts
+          src/utils/deviceRouteOverride.test.ts
+          src/utils/deviceEndpoints.test.ts
+          src/utils/deviceGrouping.test.ts
+          src/utils/smartClipboard.test.ts
+          src/utils/portMappingAutoConnect.test.ts
       - run: node scripts/fetch-official-plugins.mjs --profile offline-full --strict
       - run: pnpm run build
+        id: build
+      - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
+        if: "!cancelled() && steps.build.outcome == 'success'"
