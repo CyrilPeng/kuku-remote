@@ -21834,6 +21834,15 @@ export default function App() {
     target: RemoteTargetSummary,
     viewOnly = false
   ) => {
+    if (isHeadlessTarget(target)) {
+      setSshTerminalContext(null);
+      markHostSessionChannel(hostId, "terminal");
+      setSelectedHostId(hostId);
+      setSelectedTargetId(target.id);
+      setMiniPipOpen(false);
+      setActiveSection("terminal");
+      return;
+    }
     if (
       target.capabilities.node_kind !== "linux_server" &&
       target.resolution[0] === 0 &&

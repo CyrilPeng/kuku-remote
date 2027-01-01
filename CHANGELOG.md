@@ -2,6 +2,16 @@
 
 All notable bug fixes, enhancements, and release notes are documented in this file.
 
+## [v0.1.9.066] - 2027-01-01
+
+> **Fix resuming terminal-only or headless connected devices from main menu opening remote desktop** · 修复终端保活返回主菜单后再次点击误进远程桌面
+
+### 🐛 Bug Fixes
+- **`ui-mobile,terminal`**: Fix tapping a connected terminal-only or headless Linux server card after returning to the main menu mistakenly opening the remote desktop stage; resume the active terminal/transfer channel consistently across mobile and desktop home views, add localized keepalive labels, and guard handleEnterVmControl against headless targets.
+
+### 📋 中文更新说明
+- **[修复 · `ui-mobile,terminal`]** 修复连接远程终端（含无头 Linux 服务器）后返回主菜单、再次点击已连接设备卡片时误跳进远程桌面「等待首帧」的问题：统一按活跃会话通道（终端/文件/桌面）恢复对应工作区，更新移动端卡片终端/文件保活提示与按钮文案，并在入口层强制拦截无头服务器永不进入桌面画面。
+
 ## [v0.1.9.065] - 2027-01-01
 
 > **Fix iOS < 17 native AVSampleBufferDisplayLayer video underlay & Ubuntu Wayland EI/D-Bus pointer drag/click & Multi-Device Cloud Sync for Device Groups & Mobile Inline Grouped View** · 修复 iOS 16 原生硬件视频渲染底层与 Ubuntu Wayland 鼠标拖拽/点击异常、设备分组多端实时云同步与移动端全部设备内联分组展示
