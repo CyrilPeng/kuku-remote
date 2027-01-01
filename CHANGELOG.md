@@ -9,6 +9,8 @@ All notable bug fixes, enhancements, and release notes are documented in this fi
 - **[新增 · `transfer`]** 文件浏览器下方新增可调整高度的全宽队列，可按当前设备或全部设备管理文件、文件夹和分发批次，支持单项和批量暂停、继续、取消，以及重试、删除记录和在控制端定位发送或接收的文件。
 
 ### 🐛 Bug Fixes
+- **`transfer`** Box the transfer control command to stay within the Android IPC stack budget and check both new commands against the 1 KiB limit.
+- **[修复 · `transfer`]** 降低暂停、继续和取消传输时的 Android IPC 栈占用，将任务控制和能力查询命令纳入 1 KiB 上限检查。
 - **`transfer`** Recheck the connection after a paused reconnect and require manual verification if the final upload reply is lost, preventing duplicate uploads and incorrect cancellation reports.
 - **[修复 · `transfer`]** 重连期间暂停后重新检查设备连接。上传提交回执丢失时提示核对远端文件，避免自动重发或误报已取消。
 - **`transfer`** Keep file names and queue actions visible in narrow windows and older WebViews without CSS container queries.

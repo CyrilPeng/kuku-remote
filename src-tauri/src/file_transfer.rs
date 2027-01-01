@@ -171,24 +171,27 @@ pub(crate) fn discard_staged_file(window: WebviewWindow, path: String) -> Result
         .discard(window.label(), &path)
 }
 
-#[tauri::command]
-pub(crate) async fn control_file_transfer(
+// Keep the WebviewWindow off the Android IPC thread's inline command future.
+#[tauri::command(async)]
+pub(crate) fn control_file_transfer(
     window: WebviewWindow,
     transfer_id: String,
     action: TransferAction,
-) -> Result<&'static str, String> {
-    let key = (window.label().to_owned(), transfer_id.trim().to_owned());
-    let registry = window.state::<TransferRegistry>();
-    let control = registry
-        .active
-        .lock()
-        .map_err(|e| e.to_string())?
-        .get(&key)
-        .cloned();
-    match control {
-        Some(control) => Ok(control.request(action).await),
-        None => Ok("not_found"),
-    }
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<&'static str, String>> + Send>> {
+    Box::pin(async move {
+        let key = (window.label().to_owned(), transfer_id.trim().to_owned());
+        let registry = window.state::<TransferRegistry>();
+        let control = registry
+            .active
+            .lock()
+            .map_err(|e| e.to_string())?
+            .get(&key)
+            .cloned();
+        match control {
+            Some(control) => Ok(control.request(action).await),
+            None => Ok("not_found"),
+        }
+    })
 }
 
 #[tauri::command]

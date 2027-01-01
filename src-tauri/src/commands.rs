@@ -16228,6 +16228,14 @@ mod ipc_stack_budget_tests {
                 "pull_remote_file_to_local",
                 ret_sz_7::<tauri::WebviewWindow, _, _, _, _, _, St, _>(pull_remote_file_to_local),
             ),
+            (
+                "control_file_transfer",
+                ret_sz_3::<tauri::WebviewWindow, _, _, _>(crate::file_transfer::control_file_transfer),
+            ),
+            (
+                "file_transfer_capabilities",
+                ret_sz_2::<St, _, _>(crate::file_transfer::file_transfer_capabilities),
+            ),
             ("check_app_update", ret_sz_1::<St, _>(crate::cloud_commands::check_app_update)),
             (
                 "force_official_update_check",
