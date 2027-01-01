@@ -4484,6 +4484,63 @@ export const remoteApi = {
     });
   },
 
+  isIosNativeVideoUnderlaySupported(): Promise<boolean> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve(false);
+    }
+    return invoke<boolean>("is_ios_native_video_underlay_supported")
+      .then((v) => Boolean(v))
+      .catch(() => false);
+  },
+
+  setIosNativeVideoState(
+    active: boolean,
+    hostId?: string | null,
+    flushClear = false
+  ): Promise<boolean> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve(false);
+    }
+    return invoke<boolean>("set_ios_native_video_state", {
+      active: Boolean(active),
+      hostId: hostId ?? null,
+      flushClear: Boolean(flushClear),
+    })
+      .then((v) => Boolean(v))
+      .catch(() => false);
+  },
+
+  setIosNativeVideoRect(rect: {
+    clipX: number;
+    clipY: number;
+    clipW: number;
+    clipH: number;
+    vidX: number;
+    vidY: number;
+    vidW: number;
+    vidH: number;
+    rotDeg: number;
+    stretch: boolean;
+    visible: boolean;
+  }): Promise<void> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve();
+    }
+    return invoke<void>("set_ios_native_video_rect", {
+      clipX: rect.clipX,
+      clipY: rect.clipY,
+      clipW: rect.clipW,
+      clipH: rect.clipH,
+      vidX: rect.vidX,
+      vidY: rect.vidY,
+      vidW: rect.vidW,
+      vidH: rect.vidH,
+      rotDeg: rect.rotDeg,
+      stretch: Boolean(rect.stretch),
+      visible: Boolean(rect.visible),
+    }).catch(() => {});
+  },
+
   enterAndroidPipMode(
     width: number,
     height: number
