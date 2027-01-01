@@ -4,6 +4,9 @@ All notable bug fixes, enhancements, and release notes are documented in this fi
 
 ## [Unreleased]
 
+### PR illustrations
+- **[文档 · 传输队列]** 为传输队列 PR 附上新旧布局、目录分组、取消确认与窄窗口的五张界面图。
+
 ### ✨ Features
 - **`transfer`** Manage individual files, folders and batches in a resizable queue below the file panes. Pause, resume or cancel transfers on one device or across devices, retry or remove records, and reveal the original upload or saved download on the controller.
 - **[新增 · `transfer`]** 文件浏览器下方新增可调整高度的全宽队列，可按当前设备或全部设备管理文件、文件夹和分发批次，支持单项和批量暂停、继续、取消，以及重试、删除记录和在控制端定位发送或接收的文件。
