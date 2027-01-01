@@ -5,6 +5,7 @@ All notable bug fixes, enhancements, and release notes are documented in this fi
 ## [Unreleased]
 
 ### Test builds
+- **[检查 · CI]** 对比上游 024d856 和传输队列分支 e3f5255 的工作区测试、Clippy、国际化和前端构建，并运行传输与会话回归测试。
 - **[检查 · CI]** 对最新传输队列提交 f449305 运行前端回归、国际化、前端构建、Clippy 及含 IPC 栈大小回归的完整 Rust 工作区测试。
 - **[检查 · CI]** 将 e16d415 的任务控制与能力查询命令纳入现有的 Android IPC 栈大小测试。
 - **[检查 · CI]** 对比上游 a0c2b19 和传输队列分支 e16d415 的工作区测试、Clippy、国际化和前端构建，并运行传输与会话回归测试。

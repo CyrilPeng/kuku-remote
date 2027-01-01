@@ -17,13 +17,21 @@ env:
 
 jobs:
   verify:
-    name: Verify queue commands and PR quality checks
+    name: Transfer queue checks (${{ matrix.source }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - source: upstream
+            commit: 024d8566400f1dabe1c3bd3e6dc8d647a96238c2
+          - source: transfer-queue
+            commit: e3f5255e2146a0a93ea621fdca52d98d525dceff
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: f44930576e75236fe1fdec7cf460f58ea3f236f2
+          ref: ${{ matrix.commit }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -47,6 +55,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm run i18n:check
       - name: Run transfer, browser and session tests
+        if: matrix.source == 'transfer-queue'
         run: >-
           node --experimental-strip-types --test
           src/utils/hostSessionScope.test.ts
