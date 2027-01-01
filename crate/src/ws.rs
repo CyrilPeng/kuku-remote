@@ -554,6 +554,216 @@ pub async fn probe_krp_endpoint_alive(
     expected_host_id: Option<&str>,
     timeout: Duration,
 ) -> bool {
+    probe_krp_endpoint_alive_detailed(addr, expected_host_id, timeout)
+        .await
+        .is_ok()
+}
+
+/// Structured variant of [`probe_krp_endpoint_alive`] returning an exact failure reason
+/// (`"timeout"`, `"connection_refused"`, `"unreachable"`, `"invalid_addr"`, or `"not_krp"`)
+/// so direct-endpoint speedtests distinguish network timeouts from non-KRP or refused ports.
+pub async fn probe_krp_endpoint_alive_detailed(
+    addr: &str,
+    expected_host_id: Option<&str>,
+    timeout: Duration,
+) -> Result<(), &'static str> {
+    probe_krp_endpoint_alive_detailed_with_route_mode(
+        addr,
+        expected_host_id,
+        timeout,
+        WsDialRouteMode::Auto,
+    )
+    .await
+}
+
+/// Like [`probe_krp_endpoint_alive`], but strictly uses OS/VPN default routing (`OsTunOnly`)
+/// without running the physical-NIC TUN-bypass race (`fb_eb94befc`). Intended for background
+/// bookmark liveness probes so dead/stale saved endpoints never spam `phys_sock exceeded 250ms
+/// headstart; OS/VPN fallback won` every 30s on Android VPN/TUN devices.
+pub async fn probe_krp_endpoint_alive_os_default(
+    addr: &str,
+    expected_host_id: Option<&str>,
+    timeout: Duration,
+) -> bool {
+    probe_krp_endpoint_alive_os_default_detailed(addr, expected_host_id, timeout)
+        .await
+        .is_ok()
+}
+
+/// Structured variant of [`probe_krp_endpoint_alive_os_default`] returning an exact failure
+/// reason (`"timeout"`, `"connection_refused"`, `"unreachable"`, `"invalid_addr"`, or `"not_krp"`).
+pub async fn probe_krp_endpoint_alive_os_default_detailed(
+    addr: &str,
+    expected_host_id: Option<&str>,
+    timeout: Duration,
+) -> Result<(), &'static str> {
+    probe_krp_endpoint_alive_detailed_with_route_mode(
+        addr,
+        expected_host_id,
+        timeout,
+        WsDialRouteMode::OsTunOnly,
+    )
+    .await
+}
+
+/// Exponential failure backoff schedule for periodic background bookmark TCP liveness probes
+/// (`fb_eb94befc`): `30s -> 120s -> 300s -> 900s`, preventing dead/stale bookmarks from being
+/// hammered every 30s indefinitely.
+#[inline]
+pub fn compute_saved_endpoint_probe_backoff(consecutive_failures: u32) -> Duration {
+    match consecutive_failures {
+        0 => Duration::ZERO,
+        1 => Duration::from_secs(30),
+        2 => Duration::from_secs(120),
+        3 => Duration::from_secs(300),
+        _ => Duration::from_secs(900),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SavedEndpointProbeBackoffEntry {
+    consecutive_failures: u32,
+    next_probe_at: Instant,
+}
+
+/// Per-endpoint failure cooldown tracker for background saved-bookmark TCP probes (`fb_eb94befc`).
+/// Automatically clears all entries whenever the host network environment epoch changes, and
+/// supports per-host resets on manual connect or bookmark edits.
+#[derive(Debug, Default)]
+pub struct SavedEndpointProbeBackoffTracker {
+    last_net_epoch: u64,
+    entries: HashMap<(String, String), SavedEndpointProbeBackoffEntry>,
+}
+
+impl SavedEndpointProbeBackoffTracker {
+    const MAX_ENTRIES: usize = 512;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn normalize_key(host_id: &str, addr: &str) -> (String, String) {
+        (
+            host_id.trim().to_ascii_lowercase(),
+            addr.trim().to_ascii_lowercase(),
+        )
+    }
+
+    fn sync_epoch(&mut self, net_epoch: u64) {
+        if self.last_net_epoch != net_epoch {
+            self.entries.clear();
+            self.last_net_epoch = net_epoch;
+        }
+    }
+
+    /// Returns `true` when `(host_id, addr)` is eligible to be probed at `now`.
+    pub fn should_probe(&mut self, net_epoch: u64, host_id: &str, addr: &str, now: Instant) -> bool {
+        self.sync_epoch(net_epoch);
+        let key = Self::normalize_key(host_id, addr);
+        match self.entries.get(&key) {
+            Some(entry) => now >= entry.next_probe_at,
+            None => true,
+        }
+    }
+
+    /// Clears failure backoff for `(host_id, addr)` upon a successful probe.
+    pub fn record_success(&mut self, net_epoch: u64, host_id: &str, addr: &str) {
+        self.sync_epoch(net_epoch);
+        let key = Self::normalize_key(host_id, addr);
+        self.entries.remove(&key);
+    }
+
+    /// Records a failed probe for `(host_id, addr)` and returns the applied backoff duration.
+    pub fn record_failure(
+        &mut self,
+        net_epoch: u64,
+        host_id: &str,
+        addr: &str,
+        now: Instant,
+    ) -> Duration {
+        self.sync_epoch(net_epoch);
+        let key = Self::normalize_key(host_id, addr);
+        let next_failures = self
+            .entries
+            .get(&key)
+            .map_or(1, |e| e.consecutive_failures.saturating_add(1));
+        let backoff = compute_saved_endpoint_probe_backoff(next_failures);
+        if self.entries.len() >= Self::MAX_ENTRIES && !self.entries.contains_key(&key) {
+            self.entries.retain(|_, e| now < e.next_probe_at);
+            if self.entries.len() >= Self::MAX_ENTRIES {
+                self.entries.clear();
+            }
+        }
+        self.entries.insert(
+            key,
+            SavedEndpointProbeBackoffEntry {
+                consecutive_failures: next_failures,
+                next_probe_at: now + backoff,
+            },
+        );
+        backoff
+    }
+
+    /// Clears all backoff entries belonging to `host_id` (e.g. on manual connect or bookmark edit).
+    pub fn clear_host(&mut self, host_id: &str) {
+        let needle = host_id.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return;
+        }
+        self.entries.retain(|(hid, _), _| hid != &needle);
+    }
+
+    /// Clears all backoff entries immediately.
+    pub fn clear_all(&mut self) {
+        self.entries.clear();
+    }
+}
+
+fn classify_probe_tcp_error(err: &io::Error) -> &'static str {
+    match err.kind() {
+        io::ErrorKind::TimedOut => "timeout",
+        io::ErrorKind::ConnectionRefused => "connection_refused",
+        io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::AddrNotAvailable => "unreachable",
+        _ if is_host_down_or_unreachable_err(err) => "unreachable",
+        _ => "not_krp",
+    }
+}
+
+/// Returns `true` when probing `host` should route directly via OS/VPN default routing (`OsTunOnly`)
+/// instead of paying a 250–400ms physical-NIC TUN-bypass headstart:
+/// - Loopback, CGNAT/SD-WAN (`100.64.0.0/10`), and overlay ULA IPv6 (`fd00::/8`)
+/// - Non-local-subnet RFC1918 IPv4 addresses (e.g. EasyTier `10.126.*.*` or routed VPN subnets
+///   not matching any local physical LAN interface).
+#[inline]
+fn should_use_os_default_route_for_probe(host: &str) -> bool {
+    let ip_str = host.trim_start_matches('[').trim_end_matches(']');
+    let Ok(ip) = ip_str.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_loopback() || crate::discovery::is_cgnat_or_sdwan_ipv4(v4) {
+                return true;
+            }
+            if v4.is_private() {
+                return crate::discovery::find_local_physical_lan_bind_v4(v4).is_none();
+            }
+            false
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || crate::discovery::is_overlay_ula_ipv6(v6)
+        }
+    }
+}
+
+async fn probe_krp_endpoint_alive_detailed_with_route_mode(
+    addr: &str,
+    expected_host_id: Option<&str>,
+    timeout: Duration,
+    route_mode: WsDialRouteMode,
+) -> Result<(), &'static str> {
     let addr = addr.trim().to_owned();
     let expected_host_id = expected_host_id
         .map(str::trim)
@@ -562,15 +772,27 @@ pub async fn probe_krp_endpoint_alive(
     tokio::time::timeout(timeout, async move {
         use tokio::io::AsyncReadExt;
         let Some((host, port)) = split_host_and_port(&addr) else {
-            return false;
+            return Err("invalid_addr");
         };
         let connect_addr = if host.contains(':') && !host.starts_with('[') {
             format!("[{host}]:{port}")
         } else {
             format!("{host}:{port}")
         };
-        let Ok(stream) = connect_topology_aware_tcp(&connect_addr, timeout).await else {
-            return false;
+        let effective_route_mode = if route_mode == WsDialRouteMode::Auto
+            && should_use_os_default_route_for_probe(&host)
+        {
+            WsDialRouteMode::OsTunOnly
+        } else {
+            route_mode
+        };
+        let tcp_res = match effective_route_mode {
+            WsDialRouteMode::OsTunOnly => connect_os_default_tcp(&connect_addr, timeout).await,
+            _ => connect_topology_aware_tcp(&connect_addr, timeout).await,
+        };
+        let stream = match tcp_res {
+            Ok(s) => s,
+            Err(e) => return Err(classify_probe_tcp_error(&e)),
         };
         configure_low_latency_tcp(&stream);
 
@@ -592,23 +814,38 @@ pub async fn probe_krp_endpoint_alive(
              X-KuKu-Probe: 1\r\n\r\n"
         );
         let mut reader = BufReader::new(stream);
-        if reader.get_mut().write_all(req.as_bytes()).await.is_err() {
-            return false;
+        if let Err(e) = reader.get_mut().write_all(req.as_bytes()).await {
+            return Err(if e.kind() == io::ErrorKind::TimedOut {
+                "timeout"
+            } else {
+                "not_krp"
+            });
         }
-        if reader.get_mut().flush().await.is_err() {
-            return false;
+        if let Err(e) = reader.get_mut().flush().await {
+            return Err(if e.kind() == io::ErrorKind::TimedOut {
+                "timeout"
+            } else {
+                "not_krp"
+            });
         }
 
         let mut status_line = String::new();
-        let Ok(n0) = read_bounded_line(&mut reader, &mut status_line).await else {
-            return false;
+        let n0 = match read_bounded_line(&mut reader, &mut status_line).await {
+            Ok(n) => n,
+            Err(e) => {
+                return Err(if e.kind() == io::ErrorKind::TimedOut {
+                    "timeout"
+                } else {
+                    "not_krp"
+                });
+            }
         };
         if n0 == 0 {
-            return false;
+            return Err("not_krp");
         }
         let status_code = status_line.split_whitespace().nth(1).unwrap_or("");
         if status_code != "101" {
-            return false;
+            return Err("not_krp");
         }
 
         let mut ws_accept: Option<String> = None;
@@ -616,8 +853,15 @@ pub async fn probe_krp_endpoint_alive(
         let mut saw_end = false;
         for _ in 0..MAX_HTTP_HEADER_LINES {
             let mut line = String::new();
-            let Ok(n) = read_bounded_line(&mut reader, &mut line).await else {
-                return false;
+            let n = match read_bounded_line(&mut reader, &mut line).await {
+                Ok(n) => n,
+                Err(e) => {
+                    return Err(if e.kind() == io::ErrorKind::TimedOut {
+                        "timeout"
+                    } else {
+                        "not_krp"
+                    });
+                }
             };
             if n == 0 || line == "\r\n" || line == "\n" {
                 saw_end = true;
@@ -633,60 +877,68 @@ pub async fn probe_krp_endpoint_alive(
             }
         }
         if !saw_end {
-            return false;
+            return Err("not_krp");
         }
         if ws_accept.as_deref() != Some(expected_accept.as_str()) {
-            return false;
+            return Err("not_krp");
         }
         if let (Some(proof), Some(exp_id)) = (host_proof.as_deref(), expected_host_id.as_deref()) {
             let expected_proof = compute_krp_probe_host_proof(exp_id, &ws_key);
             if !constant_time_eq_ascii(proof, &expected_proof) {
-                return false;
+                return Err("not_krp");
             }
         }
 
         let mut rx_buf = reader.buffer().to_vec();
         let mut raw = reader.into_inner();
         let Ok((hs, init_frame)) = crate::e2ee::E2eeClientHandshake::start() else {
-            return false;
+            return Err("not_krp");
         };
-        if write_ws_frame(&mut raw, 0x2, &init_frame, true)
-            .await
-            .is_err()
-        {
-            return false;
+        if let Err(e) = write_ws_frame(&mut raw, 0x2, &init_frame, true).await {
+            return Err(if e.kind() == io::ErrorKind::TimedOut {
+                "timeout"
+            } else {
+                "not_krp"
+            });
         }
 
         let mut chunk = [0u8; 1024];
         loop {
             match try_pop_ws_frame(&mut rx_buf) {
                 Ok(Some(WsFrame::Binary(bin))) => {
-                    let ok = hs.finish(&bin).is_ok();
-                    if ok {
+                    if hs.finish(&bin).is_ok() {
                         let _ = write_ws_frame(&mut raw, 0x8, &[0x03, 0xE8], true).await;
+                        return Ok(());
                     }
-                    return ok;
+                    return Err("not_krp");
                 }
                 Ok(Some(WsFrame::Ping(_) | WsFrame::Pong(_))) => continue,
-                Ok(Some(WsFrame::Close(_) | WsFrame::Text(_))) => return false,
+                Ok(Some(WsFrame::Close(_) | WsFrame::Text(_))) => return Err("not_krp"),
                 Ok(None) => {
                     if rx_buf.len() > 4096 {
-                        return false;
+                        return Err("not_krp");
                     }
-                    let Ok(n) = raw.read(&mut chunk).await else {
-                        return false;
+                    let n = match raw.read(&mut chunk).await {
+                        Ok(n) => n,
+                        Err(e) => {
+                            return Err(if e.kind() == io::ErrorKind::TimedOut {
+                                "timeout"
+                            } else {
+                                "not_krp"
+                            });
+                        }
                     };
                     if n == 0 {
-                        return false;
+                        return Err("not_krp");
                     }
                     rx_buf.extend_from_slice(&chunk[..n]);
                 }
-                Err(_) => return false,
+                Err(_) => return Err("not_krp"),
             }
         }
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or(Err("timeout"))
 }
 
 fn strip_port_for_sni(authority: &str) -> &str {
@@ -1398,6 +1650,25 @@ pub(crate) fn configure_low_latency_tcp_for_mode(stream: &TcpStream, via_relay: 
         .with_time(Duration::from_secs(15))
         .with_interval(Duration::from_secs(5));
     let _ = sock_ref.set_tcp_keepalive(&ka);
+}
+
+/// Dials a TCP endpoint strictly through OS/VPN default routing (`WsDialRouteMode::OsTunOnly`)
+/// without running the physical-NIC TUN-bypass race (`fb_eb94befc`).
+async fn connect_os_default_tcp(tcp_addr: &str, timeout: Duration) -> io::Result<TcpStream> {
+    if let Ok(sa) = tcp_addr.parse::<SocketAddr>() {
+        if sa.ip().is_loopback() {
+            return tokio::time::timeout(timeout, TcpStream::connect(sa))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "loopback connect timed out"))?;
+        }
+        return tokio::time::timeout(
+            timeout,
+            connect_single_tuned_tcp_addr_with_mode(sa, WsDialRouteMode::OsTunOnly),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "tcp connect timed out"))?;
+    }
+    fast_tcp_connect_opts_with_mode(tcp_addr, timeout, false, WsDialRouteMode::OsTunOnly).await
 }
 
 /// Dials a TCP endpoint using `NetworkEnvManager` 4-class route selection (physical LAN NIC pin /
@@ -2981,14 +3252,14 @@ pub(crate) async fn client_ws_connect_with_route(
                     host_nat_stride,
                 )
                 .await?
-            } else if let Some(mut vpath) =
-                crate::udp_stream::resolve_scoped_verified_udp_path(peer_sock)
+            } else if let Some(mut claimed) =
+                crate::udp_stream::claim_scoped_verified_udp_path(peer_sock)
             {
-                if vpath.peer_nat_stride.is_none() {
-                    vpath.peer_nat_stride = host_nat_stride;
+                if claimed.path().peer_nat_stride.is_none() {
+                    claimed.path_mut().peer_nat_stride = host_nat_stride;
                 }
-                crate::udp_stream::connect_udp_reliable_stream_with_verified_path(
-                    vpath,
+                crate::udp_stream::connect_udp_reliable_stream_with_claimed_verified_path(
+                    claimed,
                     Duration::from_millis(2200),
                 )
                 .await?
@@ -4587,5 +4858,52 @@ mod tests {
             "ForceDirect must make 0 attempts to broken HTTP proxy {broken_proxy_addr}"
         );
         proxy_task.abort();
+    }
+
+    #[tokio::test]
+    async fn probe_krp_endpoint_alive_detailed_distinguishes_timeout_refused_and_not_krp() {
+        // 1. Silent/hanging TCP listener -> "timeout"
+        let silent_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent_ln.local_addr().unwrap().to_string();
+        let silent_task = tokio::spawn(async move {
+            if let Ok((sock, _)) = silent_ln.accept().await {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                drop(sock);
+            }
+        });
+        assert_eq!(
+            probe_krp_endpoint_alive_detailed(&silent_addr, None, Duration::from_millis(200)).await,
+            Err("timeout")
+        );
+        silent_task.abort();
+
+        // 2. Closed/unbound local port -> "connection_refused"
+        let closed_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_ln.local_addr().unwrap().to_string();
+        drop(closed_ln);
+        assert_eq!(
+            probe_krp_endpoint_alive_detailed(&closed_addr, None, Duration::from_millis(400)).await,
+            Err("connection_refused")
+        );
+
+        // 3. Immediate EOF / non-KRP HTTP listener -> "not_krp"
+        let eof_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eof_addr = eof_ln.local_addr().unwrap().to_string();
+        let eof_task = tokio::spawn(async move {
+            if let Ok((sock, _)) = eof_ln.accept().await {
+                drop(sock);
+            }
+        });
+        assert_eq!(
+            probe_krp_endpoint_alive_detailed(&eof_addr, None, Duration::from_millis(400)).await,
+            Err("not_krp")
+        );
+        let _ = eof_task.await;
+
+        // 4. Overlay & non-local RFC1918 route helper skips physical-NIC TUN bypass.
+        assert!(should_use_os_default_route_for_probe("10.126.126.2"));
+        assert!(should_use_os_default_route_for_probe("100.64.0.5"));
+        assert!(should_use_os_default_route_for_probe("fd7a:115c:a1e0::1"));
+        assert!(!should_use_os_default_route_for_probe("203.0.113.10"));
     }
 }

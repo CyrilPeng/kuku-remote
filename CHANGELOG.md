@@ -15,10 +15,128 @@ All notable bug fixes, enhancements, and release notes are documented in this fi
 - **[修复 · `transfer`]** 为旧版 WebView 增加窄窗口布局兼容，避免任务名称被操作栏挤出可视区。
 - **`transfer`** Stop active transfers at chunk boundaries and clean up partial files on cancellation. Keep paused jobs on the same connection and indicate when a peer lacks upload cancellation support.
 - **[修复 · `transfer`]** 修复运行中的任务取消后仍可能继续传输、分发任务取消后仍可能入队的问题。暂停后保留同一连接上的传输进度，取消时清理临时文件，旧版被控端缺少上传取消能力时提示升级。
-- **`transfer`** Keep other devices' desktop, audio and picture-in-picture state when cancelling or disconnecting a file transfer connection. Apply lock on exit only to desktop sessions.
-- **[修复 · `transfer`]** 取消文件连接或断开传输设备时保留其他设备的画中画、声音和桌面状态，纯文件连接不触发桌面退出锁屏。
-- **`transfer`**: Start file transfers directly from LAN discovery, saved devices, IP addresses or device IDs. Keep the file browser and its queue independent of desktop selection and window closure. Retry empty target lists and resume queued work after reconnection.
-- **[修复 · `transfer`]** 支持从局域网发现、最近连接、IP 地址和设备 ID 直接发起文件传输。文件浏览与桌面分别选择目标，关闭桌面或小窗时保留文件浏览和传输队列，首次获取目标为空时支持重新获取，连接恢复后重试传输。
+
+## [v0.1.9.064] - 2026-12-31
+
+> **Complete 21/21 Windows NVENC SEH trampolines and thread-scoped VEH suppression, Auto-detect root vs rootless privileges in Linux headless installer and fix silent user-mode offline & Deduplicate custom-grouped devices in desktop sidebar and nest them under My Devices** · 补齐 Windows NVENC 全量 21 处 SEH 异常兜底与 VEH 线程抑制、Linux 无头服务器安装脚本自动识别 root / 非 root 权限并修复非管理员秒离线与修复桌面端左侧自定义分组设备重复显示并统一收纳至「我的设备」折叠区
+
+### 🐛 Bug Fixes
+- **`windows-nvenc`**: Fixed the v0.1.9.062 nvEncodeAPI64.dll+0x24230 initialization SEH crash (crash_03befead) by wrapping all 8 remaining init/query/error NVENC FFI calls in MSVC __try/__except trampolines (21/21 full coverage) and adding a lock-free thread-scoped first-chance VEH suppression guard in kuku-proto so caught driver faults never leave phantom crash signal files while preserving unhandled crash reporting.
+- **`linux-install`**: Unified Headless Server and Rootless UI modes across KuKu Remote and the web portal into a single auto-detecting command (removing hardcoded sudo); updated install-linux.sh / install.sh to auto-detect root or passwordless sudo and fall back seamlessly to rootless user-mode for non-root users, with loginctl linger checks, detached background daemon fallback when linger or systemd is unavailable, explicit --data-dir consistency, and post-start liveness verification with journal/log diagnostics.
+- **`ui-sidebar`**: Fixed custom-grouped devices appearing duplicated across My Devices, Virtual Devices, and Recent/Saved in the desktop sidebar: added partitionSidebarCustomGroups deduplication with unique device totals, nested custom groups and Ungrouped under My Devices with collapse clipping CSS, added proHome.subgroupUngrouped across 10 locales, and added 5 unit tests.
+
+### 📋 中文更新说明
+- **[修复 · `windows-nvenc`]** 修复 v0.1.9.062 上报的 nvEncodeAPI64.dll+0x24230 初始化阶段 SEH 崩溃（crash_03befead）：补齐 nvenc_seh.c 对全部 8 个遗漏初始化/查询/报错 FFI 的 MSVC __try/__except 跳板包裹（全量 21/21 覆盖），并在 kuku-proto 崩溃守护中新增无锁线程级 First-Chance VEH 抑制守卫，杜绝已拦截驱动异常残留假崩溃信号文件且保持真实未处理崩溃完整上报。
+- **[修复 · `linux-install`]** 统一客户端与官网的「无头服务器」与「免 sudo 用户态」入口为单一自动适配命令（移除无头命令硬编码 sudo）；install.sh 自动检测 root / 免密 sudo 并在普通非 root 环境下自动切换用户态部署；新增 loginctl linger 检测、无 linger/无 systemd 时自动切换后台脱离守护进程、显式 --data-dir 对齐及启动后存活校验与失败日志输出，根治非管理员运行后上线秒离线且无报错问题。
+- **[修复 · `ui-sidebar`]** 修复桌面端左侧设备栏中已加入自定义分组的设备在外层「我的设备」「虚拟设备」「最近/已保存」中重复显示的问题：新增 partitionSidebarCustomGroups 纯函数去重并按唯一设备计数，将自定义分组与「未分组」统一收纳进「我的设备」折叠层级，补齐折叠防穿透样式、10 语种 proHome.subgroupUngrouped 文案及 5 组边界单测。
+
+## [v0.1.9.063] - 2026-12-31
+
+> **Cross-OS Xbox gamepad passthrough, one-click ViGEmBus install & remote host prompt** · 跨端实体 Xbox 手柄透传、虚拟驱动一键安装与远程激活提醒
+
+### ✨ Improvements & Architecture
+- **`gamepad`**: Implemented native Android gamepad capture, macOS IOHIDManager Xbox capture and desktop fallback mapper, zero-SDK Windows ViGEmBus Xbox 360 injection with one-click SHA-256-verified installer in Settings, remote controller-to-host install prompt RPC (PromptGamepadDriverInstall) with host popup dialog, Linux /dev/uinput support, and a live gamepad tester in Settings.
+
+### 📋 中文更新说明
+- **[优化 · `gamepad`]** 落地 Android 原生手柄采集（拦截 BUTTON_B 返回键/D-Pad/双摇杆/双扳机）、macOS 原生 IOHIDManager 蓝牙 Xbox 手柄采集与桌面键鼠映射兜底、Windows 零依赖 ViGEmBus 虚拟 Xbox 360 驱动注入及设置页一键下载校验安装（SHA-256 校验 + UAC 显式授权）、主控端激活被控端弹出驱动安装提醒（KrpRpcRequest::PromptGamepadDriverInstall）与 Linux /dev/uinput 虚拟手柄支持，并在「设置 → 显示与外设」提供实时手柄测试器。
+
+## [v0.1.9.062] - 2026-12-31
+
+> **Count KuKuVM Host as a Single Device Slot, Fix Windows NVENC D3D11 race crash with SEH guard, stabilize iOS 16.4 decoding & crash breaker, and add native in-app email binding, Fix intermittent macOS headless virtual display on-connect fit-window resolution stall (#137) & 1 More Updates** · KuKuVM 按单设备槽位统计与展示、修复 Windows NVENC 并发崩溃与 SEH 兜底、iOS 16.4 白屏冻结熔断，并新增客户端原生邮箱绑定、修复 macOS 无头虚拟屏重连时自适应窗口分辨率间歇未生效（#137）等 4 项更新
+
+### 🐛 Bug Fixes
+- **`ui`**: Fixed Device Dashboard, desktop workbench sidebar/collapsed rail, Device Manager, and custom groups counting multiple VMs inside one KuKuVM host as separate devices; each KuKuVM host now occupies a single device slot with in-workbench VM instance switching and per-VM power controls.
+- **`video-ios-account`**: 1) Windows NVENC crash fix: isolate WGC/DXGI capture onto dedicated ID3D11Device instances instead of sharing NVENC's live device, enforce mutually exclusive WGC/DXGI recovery, guard device-removed Drop/last-error/pool eviction paths, and wrap MSVC NVENC FFI calls with a __try/__except SEH trampoline for crash-free MFT fallback; 2) iOS < 17 stability & crash breaker: lock prefer-hardware + avcC (never toggle no-preference), set optimizeForLatency=false with maxInFlight=2 and auto 720p step-down, defer 2D VideoFrame.close() by 1 frame, remove per-frame transform churn, latch 16ms timer on wedged rAF, cap auto-FPS at 30, add WebContent termination crash breaker, and sync UDP demotion cooldown epoch; 3) Native in-app email binding for OAuth accounts: add OAuth relay email badge, in-app bind/change email dialog (6-digit OTP, passwordless initial password setup, TOTP support, L1 fallback), and fix cached email sync on policy refresh.
+- **`macos-display`**: Fix intermittent macOS headless virtual display (KuKu Headless Display) reconnect race where on-connect fit-window stayed stuck at 1920x1080 1x (#137): controller suppresses concurrent ListDisplayModes probes during fit-window on-connect, decouples effect deps to prevent mid-flight cancellation, clears lastFitReqRef with bounded backoff retries (450/900/1600ms) and layout-settle polling on errors/superseded/stale virtual modes, prevents parent-child scaleMode clobbering, and extends in-flight oscillation grace (self-healing even against 0.1.9.051 hosts); macOS host strictly verifies applied virtual display modes instead of returning false Ok(1920x1080 1x) and serializes headless spawn locking.
+- **`remote`**: Fix off-by-1 revision AAD mismatch when sealing Plane B E2EE sync vault (which caused deterministic sync vault AEAD decryption failed on the 2nd sync) and add lossless compat self-healing for existing server vaults; fix pending_dek_rotation order and keyring_version validation; guard test_device_ssh_fallback against locked-vault false validation errors and add non-portable local-to-cloud continuity; fix SSH fallback modal horizontal overflow clipping, localize sync vault crypto errors across all 10 locales, and auto-return to the vault unlock panel on lock/decrypt failures.
+
+### 📋 中文更新说明
+- **[修复 · `ui`]** 修复设备看板、桌面工作台侧栏/折叠导航栏、设备管理页与自定义分组将单个 KuKuVM 宿主下的多个虚拟机拆算为多台设备的问题；统一将每个 KuKuVM 宿主计为 1 个设备位置，并在设备详情内提供多虚拟机实例切换与独立启停控制。
+- **[修复 · `video-ios-account`]** 1) Windows NVENC 崩溃根治：捕获端（WGC/DXGI）改用独立 ID3D11Device 与 NVENC 彻底隔离，DXGI/WGC 恢复严格互斥销毁防三路并发踩踏；补齐设备移除后 Drop/错误查询/纹理池清理守卫，并新增 MSVC SEH 异常兜底，遇驱动故障安全降级 MFT 不再闪退宿主进程；2) iOS < 17 画面卡死/白屏与低帧率专项修复：禁止切 no-preference、采用 optimizeForLatency=false 与 maxInFlight=2、出错自动降 720p；2D Canvas 延迟 1 帧释放 VideoFrame 并取消每帧 transform 抖动、rAF 异常切 16ms 定时绘制、默认 30fps 并新增 WebContent 崩溃熔断器（避免白屏跳首页死循环），同时补齐 UDP 降级冷却 epoch 同步；3) 第三方 OAuth 账号原生绑定邮箱：客户端与 Web 远控账号设置新增 OAuth 临时邮箱提示、原生绑定/修改邮箱弹窗（6 位验证码 + 首次设密免填原密码 + 2FA 校验）并修复刷新策略时客户端邮箱缓存未同步的问题。
+- **[修复 · `macos-display`]** 修复 macOS 无头虚拟屏（KuKu Headless Display）断开重连时「每次连接自动调整 → 适应窗口」间歇停留在 1920x1080 1x 的竞态缺陷（#137）：主控端抑制 fit_window 连接期并发 ListDisplayModes 探测、移除 activeTargetSupportsHiDpi 误取消依赖、在 RPC 报错/被覆盖/虚拟屏返回陈旧 1080p 时清理 lastFitReqRef 并做有界退避重试（450/900/1600ms，最多 3 次）与布局就绪等待、修复父子 scaleMode 覆写并扩大虚拟屏在途切模防抖宽限（对 0.1.9.051 旧被控端同样自愈）；macOS 被控端取消未命中伪成功返回值并在虚拟屏创建期间序列化并发锁避免返回伪非虚拟屏。
+- **[修复 · `remote`]** 修复云端加密同步库写入时 AAD 版本号与服务端递增后差 1 导致二次同步必报 sync vault AEAD decryption failed 的缺陷，新增兼容读取自动无损自愈已有错位密文；修正密钥轮换顺序与 keyring_version 校验；修复登录态 SSH 兜底留空凭据测试连接误报必填、非便携本地配置未平滑衔接云端的问题；修复 SSH 兜底配置弹窗横向裁切溢出，并补齐全语言加密同步错误提示与自动切回解锁面板。
+
+## [v0.1.9.061] - 2026-12-31
+
+> **Fix iOS 16.4 rAF freeze, Haswell QSV/LAN signal & speedtest, Ubuntu deb hang (#135), Android zombie VD (#136) & merge PR #134** · 修复 iOS 16.4 渲染挂起、Haswell QSV/局域网信号测速、Ubuntu deb 升级卡死（#135）、Android 僵尸屏（#136）并合入 PR #134
+
+### 🐛 Bug Fixes
+- **`ios-haswell-android-linux`**: 1) Fix iOS 16.4 rAF/2D canvas stall (fb_7b04c0e6) via foreground >=50ms rAF escape, 64ms legacy iOS watchdog, and zero-reflow GPU compositor nudge; 2) Fix Haswell HD 4600 macroblocks & LAN UX (fb_df9c2f06): deprioritize Gen 7/7.5 Intel QSV below Microsoft H264 MFT in Auto mode, cap legacy Intel at <=60fps, extend clarity floor to 1366x768, decouple RTT color & healthy <40ms LAN signal bars, and add structured endpoint speedtest errors + live RTT fallback; 3) Merge PR #134 (@yixing233) forwarding Android external mouse wheel events to remote desktop; 4) Fix Ubuntu 24 .deb upgrade hang (#135) via non-blocking timed postinst systemctl, TimeoutStopSec=10 + 2s runtime shutdown, and synced --reinstall --allow-downgrades noninteractive install.sh; 5) Fix Android 13/MIUI 14 zombie VirtualDisplay (#136) with 3.5s RGBA 0-frame watchdog, 1x API<=33 VirtualDisplay recreate, automatic reauth notification, and localized controller disconnect toast.
+
+### 📋 中文更新说明
+- **[修复 · `ios-haswell-android-linux`]** 1) iOS 16.4 渲染唤醒（fb_7b04c0e6）：前台 scheduleDrawLatest 新增 >=50ms rAF 卡死逃生直绘与 iOS < 17 64ms 单帧看门狗，2D Canvas 提升 GPU 层并在 drawImage 后触发零回流合成 nudge，彻底消除需双指缩放才刷帧与速率归零；2) Haswell QSV 与局域网体验（fb_df9c2f06）：Auto 模式下 Gen 7/7.5 老 Intel 核显（HD 2500/4000..5200）默认退让 Microsoft H264 MFT 彻底根治首行以下 QP=51 巨型宏块（保留手动强选 QSV），老 Intel 封顶 <=60fps，清晰度底线覆盖 1366x768，修复 3ms 局域网误显红字/1 红格及测速细分超时/拒绝并回显活跃 RTT；3) 合入社区 PR #134（@yixing233）：支持 Android 外接鼠标滚轮事件精准转发至远端桌面；4) Ubuntu 24 .deb 升级卡死（#135）：postinst 改非阻塞超时 systemctl --no-block </dev/null，linux_service.rs 加 TimeoutStopSec=10 与 2s 停机超时，双份 install.sh 补 --reinstall --allow-downgrades 与非交互参数并修正 ku-ku-remote 包名；5) Android 13/MIUI 14 僵尸屏（#136）：KukuMediaProjectionService 补齐 RGBA 0 帧看门狗与 API <= 33 单次安全重建 VirtualDisplay，确认录屏被抢占后即时发重授权通知并在主控端弹窗提示。
+
+### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
+
+- **[@yixing233](https://github.com/yixing233)** ([#134](https://github.com/kukuvm/kuku-remote/pull/134)): Fix Android external mouse wheel forwarding to remote desktop · 修复 Android 外接鼠标滚轮事件向远端桌面转发
+
+## [v0.1.9.060] - 2026-12-30
+
+> **Unlock Direct LAN H.264 clarity bitrate, fix Haswell Intel QSV macroblocks & Windows OTA boot-guard race** · 解锁直连局域网与低延迟 H.264 清晰度码率，根治老 Intel QSV 宏块涂抹与 Windows OTA 启动守卫误杀
+
+### 🐛 Bug Fixes
+- **`win-qsv-lan-qos-ota`**: 1) Fix Direct LAN cold-start, Wi-Fi (srtt<=15ms), and clean TCP sessions being throttled to 4.88 Mbps by is_abundant_network, and upgrade low-RTT direct/overlay H.264 clarity floor with FPS scaling (1080p >= 5.0 Mbps @ 30fps / >= 6.5 Mbps @ 60fps) while preserving OfficialRelay/data_saver caps; 2) Fix Haswell Intel HD 4600 QSV mid-frame macroblock smearing & static-refinement freeze via crisp desktop-text init bounds (Quality>=82, MinQP<=15, MaxQP<=30), 1.8x peak / 250ms VBV headroom, honoring <=35fps OutputType, and safe bitrate-only static refinement (zero MEError); 3) Fix Windows OTA 15s Boot Guardian kill race & false abnormal_exit(exit_code=1) reports on slow elevated WebView2 laptops by spawning the 6s health confirm before synchronous window build, widening Windows grace to 30s, and clearing active_<pid>.json before guard termination.
+
+### 📋 中文更新说明
+- **[修复 · `win-qsv-lan-qos-ota`]** 1) 修复直连局域网在冷启动未探测、Wi-Fi（srtt<=15ms）与干净 TCP 下被 is_abundant_network 误限速至 4.88 Mbps 的问题，并按帧率提升低延迟直连/虚拟组网 H.264 清晰度底线（1080p 30fps >= 5.0 Mbps / 60fps >= 6.5 Mbps），同时保持官方中继与省流模式窄带保护不变；2) 根治 Haswell Intel HD 4600 QSV 编码白底 PDF 出现帧内巨型 16x16 宏块且停滚不回锐的问题：初始化锁定文字高清晰度下界（Quality>=82, MinQP<=15, MaxQP<=30）、峰均比扩至 1.8x 与 250ms VBV 缓冲、<=35fps 时遵循原生帧率不再强锁 60fps，并改为纯码率静态精修冲刺（零 MEError）；3) 修复 Windows 老本 OTA 升级后因提权 WebView2 冷启超 15s 被启动守卫误杀并上报假 abnormal_exit(exit_code=1) 的竞态：提前启动 6s 核心健康确认、Windows 守卫宽限扩至 30s 并在超时强杀前清理 active_<pid>.json。
+
+## [v0.1.9.059] - 2026-12-30
+
+> **Fix Linux GNOME Wayland smart clipboard wl-paste focus/blur loop and Dock ghost icons (#133) & Fix iOS 16.4 WebCodecs freeze, Windows H.264 bitstream stability & UDP demotion sync** · 根治 Linux GNOME Wayland 智能剪贴板 wl-paste 抢焦点死循环与 Dock 刷屏（#133）、根治 iOS 16.4 点击卡死与 Windows H.264 码流/UDP 降级同步问题
+
+### 🐛 Bug Fixes
+- **`linux-wayland`**: 1) Switched Linux Tauri clipboard read/write to in-process non-blocking GTK3 async APIs (request_contents/request_text/set_text), eliminating wl-paste/wl-copy temporary xdg_toplevel windows, focus theft, and GNOME Dock ghost icons on Wayland; 2) Guarded frontend Smart Clipboard against Linux blur reads for non-Linux targets and added in-flight I/O tracking with 1200ms/1500ms focus/blur oscillation cooldowns; 3) Serialized Lite/headless wl-paste/wl-copy behind a global mutex with a 600ms TTL read cache.
+- **`ios-decoder-win-h264-udp`**: 1) Restore optimizeForLatency=true on iOS < 17 WebCodecs, block/auto-heal prefer-software and descriptionless Annex-B fallback, normalize HRD bitrates in structural SPS comparison, reset wedged decoders before feeding keyframes when decodeQueueSize >= 6, enforce strict NAL 5 IDR keyframe gating, and persist WKWebView WebContent process terminations into kuku-diag.log; 2) Pin Windows NVENC H.264 level monotonically to prevent 0x33/0x2a/0x28 churn, force IDR + SPS/PPS on FPS reconfigure, and require genuine NAL 5 IDR for is_keyframe on both NVENC and Media Foundation; 3) Align Host/Client Strike-1 UDP demotion cooldown to 30s with mandatory reset_rx_confirmed_on_demote() across all host demotion paths and add client transport-level OP_VIDEO_ACK fallback during transient >=1200ms decoder stalls.
+
+### 📋 中文更新说明
+- **[修复 · `linux-wayland`]** 1) Linux Tauri 桌面端改用进程内原生 GTK3 非阻塞异步剪贴板 API（request_contents/request_text/set_text），Wayland 会话下不再拉起 wl-paste/wl-copy 临时窗口抢占焦点或刷出 Dock 幽灵图标；2) 前端智能剪贴板在 Linux 桌面连接非 Linux 主机时不再于 blur 阶段读本地剪贴板，并为剪贴板 I/O 增加在途互斥与 1200ms/1500ms 焦点冷却防自激；3) Lite/无头后端为 wl-paste/wl-copy 增加全局串行锁与 600ms TTL 读缓存。
+- **[修复 · `ios-decoder-win-h264-udp`]** 1) iOS < 17 WebCodecs 解码器恢复 optimizeForLatency=true，自动纠偏并禁用 1080p 软解与无 avcC 的 Annex-B 回退，修复动态 HRD 码率误重建与关键帧绕过队深上限问题，严格仅凭 NAL 5 (IDR) 标记关键帧，并将 WKWebView WebContent 崩溃重载接入诊断日志；2) Windows NVENC 单调锁定 H.264 level 消除 0x33/0x2a/0x28 跳变、FPS 重配强插 FORCE_IDR + SPS/PPS，NVENC 与 Media Foundation 统一仅以真实 NAL 5 标记关键帧；3) 主客 UDP 自降级冷却统一为 30s 且主机 7 处降级路径必调 reset_rx_confirmed_on_demote()，客户端新增前端解码暂歇 >=1200ms 时的传输层 OP_VIDEO_ACK 兜底避免误杀局域网 UDP。
+
+## [v0.1.9.058] - 2026-12-30
+
+> **Fix dual-stack P2P prflx/socket contention, smooth silent upgrade & in-band migration, and widen macOS cold-start guard & Merge PR #130, fix relay disconnects & E2EE TCP RTT, fix iOS 16/Intel QSV/Win11 VDD/Linux tray & add view-only cursor display** · 修复双栈 P2P 打洞互扰与并发抢包、优化静默升级/带内迁移与 macOS 首帧冷启动、合入 PR #130、根治中继断连与双跳 RTT、修复 iOS 16/老核显 QSV/Win11 虚拟屏/Linux 托盘并新增仅观看光标显示
+
+### 🐛 Bug Fixes
+- **`p2p`**: 1) Split IPv4/IPv6 prflx latches so IPv6 prflx arrival never aborts IPv4 punching or birthday probes; 2) Enforced exclusive RAII socket leasing in VerifiedUdpPathStore to eliminate concurrent recv_from SYN_ACK stealing across sibling probes; 3) Replaced 300ms silent-upgrade PLI bursts with RTT-aware pacing, capped initial WAN cloned FPS <=60, parallelized in-band migration dialing with diagnostics and per-leg stat resets, and synced host slow-start caps before post-switch IDR; 4) Moved background saved-endpoint TCP liveness probes off physical TUN bypass with exponential failure backoff and widened headless macOS cold-start UDP blackhole guard to ~6s.
+- **`multi-platform`**: 1) Merged @taogl88 PR #130 (self-hosted presence, Android reconnect auto-unlock & Windows worker DACL verification); 2) Fixed 2-3m relay disconnects (10s/10s keepalive in official & open-source kuku-relay) and added E2EE KeepalivePing/Pong for true end-to-end relay TCP RTT with relaxed 18s/22s cross-border heartbeat timeouts; 3) Fixed iOS 16.4.1 false static-screen UDP drought/ping-pong, faster Annex-B fallback & Dynamic Island left safe-area occlusion; 4) Fixed legacy Intel HD 4600 QSV MEError/blur regression, Win11 MttVDD 26.12.3 XML/ACL + auto-fallback to bundled 24.12.24, and Linux taskbar-minimize keep-alive when tray host is absent; 5) Enabled embedded remote cursor in View-Only mode with multi-session OR aggregation.
+
+### 📋 中文更新说明
+- **[修复 · `p2p`]** 1) 拆分 IPv4/IPv6 独立 prflx 锁存槽位，彻底解决双栈环境下 IPv6 到达提前打断 IPv4 打洞与生日探测的问题；2) 为 VerifiedUdpPathStore 引入独占租约，杜绝多候选共享同一 UDP Socket 并发 recv_from 互抢 SYN_ACK；3) 静默升级首帧等待改为 RTT 感知节流且 WAN 升级前限幅 <=60fps，带内迁移改并发竞速、补充诊断日志、清零旧链统计并在被控端切链慢启动后立即同步编码器；4) 后台书签 TCP 探活改走系统默认路由并增加失败指数退避，同时将无头 macOS 虚拟屏冷启动首帧黑洞窗口放宽至约 6s。
+- **[修复 · `multi-platform`]** 1) 合入 @taogl88 PR #130（自建节点在线态、Android 切网重连自动解锁与 Windows worker 权限校验）；2) 修复中继 2–3 分钟断连（官方与开源自建中继 pump_one_way 保活改 10s/10s）与中继 TCP 端到端双跳 RTT（E2EE KeepalivePing/Pong，跨国中继超时放宽至 18s/22s）；3) 修复 iOS 16.4.1 静屏误降级与 UDP-TCP 乒乓、提前切 Annex-B 并彻底修复左侧灵动岛安全区遮挡；4) 修复老旧 Intel HD 4600 QSV MEError 与起播模糊卡顿、Win11 MttVDD 26.12.3 零输出自动回退 24.12.24 及 LOCAL SERVICE 权限、Linux 无托盘环境关闭主窗口改最小化保活；5) 仅观看模式自动开启远端鼠标内嵌（多控会话 OR 聚合防误关）。
+
+### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
+
+- **[@taogl88](https://github.com/taogl88)** (`PR #130`): Restore self-hosted peer presence and Windows auto-unlock on Android reconnect · 自建节点在线态查询与 Android 切网重连 Windows 自动解锁恢复
+
+## [v0.1.9.057] - 2026-12-30
+
+> **Fix Windows NVENC connect crash (0xC0000005) and iOS tao AppState panic** · 根治 Windows NVENC 连接闪退与 iOS tao 状态机崩溃
+
+### 🐛 Bug Fixes
+- **`crash-resilience`**: Added isolated out-of-process Windows NVENC probe (--probe-nvenc) and driver-fingerprint persistent crash circuit breaker (auto-fallback to MFT/CPU with zero host crashes and auto-recovery on driver update), fixed shared D3D11 synchronization, TDR pre-checks, Frame-0 reconfigure and dynamic resize state machine; blocked iOS ExitRequested/exit calls to work around upstream tao AppState bug, eliminated synchronous UIKit/PiP/biometric re-entrancy, and preserved the first panic record in crash guard.
+
+### 📋 中文更新说明
+- **[修复 · `crash-resilience`]** Windows 端新增子进程 NVENC 隔离预检（--probe-nvenc）与基于驱动 DLL 指纹的持久化熔断器（故障驱动零主进程闪退自动降级 MFT/CPU，升级驱动后自动恢复），并修复 D3D11 共享上下文并发锁、TDR 前置检查、第 0 帧误重配及动态分辨率重建；iOS 端拦截 RunEvent::ExitRequested 与退出调用避开上游 tao 状态机缺陷，清除安全区/布局/PiP/生物识别同步重入并在崩溃守卫中保留首个 panic 现场。
+
+## [v0.1.9.056] - 2026-12-30
+
+> **Support headless file transfer & plugin silent sync without desktop session (PR #129), and fix iOS 16.4 H.264 Decoder failure & mobile UI regressions (#127)** · 支持免连桌面直接传文件与插件静默直连同步（PR #129）、修复 iOS 16.4 H.264 解码崩溃与横竖屏 UI 异常（#127）
+
+### 🐛 Bug Fixes
+- **`ios`**: Fix iOS 16.4.1 real-device regressions (#127): (1) preserve native encoder SPS on iOS < 17 and add a 60s sliding-window VideoDecoder error escalation (raw SPS -> Annex-B) to eliminate repeated mid-session H.264 Decoder failure loops; (2) hook viewSafeAreaInsetsDidChange, viewWillTransitionToSize, and orientation notifications in ios_bridge.m plus landscape left-edge safe offset to clear Dynamic Island; (3) restore Light Theme background on .kr-kuku-sheet, strip inline blur on the signal popup, and lock landscape right-rail button SVG size against click shrinking.
+
+### ✨ Improvements & Architecture
+- **`transfer`**: Merge PR #129 (thanks @CyrilPeng): decouple file transfer from remote desktop sessions, merging connected/cloud/LAN/recent devices with direct IP/peer-code headless file connect and preserving KRP connections when closing desktop while file browsing or active/queued transfers exist; also fix start_native_file_drag async Future stack size (1912B->16B).
+- **`plugins`**: Enable headless plugin file transfer without opening remote desktop: PluginIframeSandbox devices.connect now supports transferOnly silent KRP sessions (zero desktop/video stream), and official kuku.folder-mapping 1.1.1 lists online/LAN/saved devices and auto-connects silently for preview & sync.
+
+### 📋 中文更新说明
+- **[优化 · `transfer`]** 合入 PR #129（感谢 @CyrilPeng）：将文件传输与远程桌面会话彻底解耦，文件页合并已连接/云端/局域网/最近连接设备并支持直输 IP 或设备码发起纯文件会话，关闭远程桌面窗口时若仍在浏览文件或存在排队/传输中/重连任务将自动保留连接不中断；同步修复 start_native_file_drag 异步命令 Future 栈大小（1912B→16B）。
+- **[优化 · `plugins`]** 打通插件无桌面文件传输能力：沙箱 devices.connect 支持 transferOnly 静默纯传输建连（零桌面窗口、零视频流），官方「文件夹映射与同步」插件升级至 1.1.1 支持直接选择在线/局域网/已保存未连接设备一键静默建连预览与同步。
+- **[修复 · `ios`]** 基于实机日志与截图修复 iOS 16.4.1（#127）：① 针对 iOS < 17 默认保留编码器原生 SPS 不改写 VUI，并为 H.264 VideoDecoder 增加 60 秒滑动窗错误升级（反复 Decoder failure 自动切原生 SPS / Annex-B），解决局域网低帧率卡顿与反复解码崩溃；② ios_bridge.m 监听物理旋转与安全区变更钩子并在横屏小高断点补齐左边缘安全边距，彻底解决灵动岛遮挡；③ 修复浅色主题下控制抽屉底色误变黑、移除连接信息弹层内联模糊并锁定横屏右侧按钮图标尺寸防止点击缩小。
+
+### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
+
+- **[@CyrilPeng](https://github.com/CyrilPeng)** ([#129](https://github.com/kukuvm/kuku-remote/pull/129)): Decouple file transfer from remote desktop sessions, enabling direct file transfer without desktop connection and preserving active transfers on desktop close · 解耦文件传输与远程桌面会话管理，支持直接发起文件传输并在关闭远程桌面时保留传输任务
 
 ## [v0.1.9.055] - 2026-12-29
 

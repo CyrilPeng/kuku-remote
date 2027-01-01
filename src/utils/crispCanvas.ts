@@ -80,6 +80,7 @@ export class CrispFrameRenderer {
   private isAndroid: boolean;
   private isIos: boolean;
   private isIosLegacy: boolean;
+  private lastIosLegacyVideoFrame: VideoFrame | null = null;
   private preferDirect2dVideo: boolean;
   private reusableImageData: ImageData | null = null;
   private lastRgbaSnapshot: { data: Uint8Array; w: number; h: number } | null = null;
@@ -201,6 +202,11 @@ export class CrispFrameRenderer {
           const major = m ? Number.parseInt(m[1], 10) : 0;
           return Number.isFinite(major) && major > 0 && major < 17;
         })());
+    if (this.isIosLegacy) {
+      // Promote `<canvas>` onto its own GPU layer on iOS < 17 (e.g. 16.4 WKWebView) so
+      // zero-layout-cost compositor nudges reliably flush `drawImage(VideoFrame)` commits.
+      this.canvas.style.transform = "translate3d(0,0,0)";
+    }
     this.onContextRestoredBound = () => {
       this.gl = null;
       this.isWebGL2 = false;
@@ -483,12 +489,17 @@ export class CrispFrameRenderer {
     }
 
     // Clamp 2D backing canvas dimensions:
-    // - iOS < 17 (e.g. iOS 16.4.1) caps to 2560x1440 (3.68M px) to avoid WebKit 16 GPUProcess
-    //   IOSurface memory pressure & Jetsam crashes on 3x Retina displays (#127).
+    // - iOS < 17 (e.g. iOS 16.4.1) caps to 1920x1080 (and 1280x720 when source height <= 720)
+    //   to avoid WebKit 16 GPUProcess IOSurface memory pressure & Jetsam crashes on 3x Retina displays (`fb_7b04c0e6`).
     // - iOS 17+ caps at Safari/WKWebView hard limits (4096 max edge, 16.7M px area).
     if (this.isIos) {
-      const maxEdge = this.isIosLegacy ? 2560 : 4096;
-      const maxArea = this.isIosLegacy ? 2560 * 1440 : 16_777_216;
+      const legacy720 = this.isIosLegacy && h <= 720;
+      const maxEdge = this.isIosLegacy ? (legacy720 ? 1280 : 1920) : 4096;
+      const maxArea = this.isIosLegacy
+        ? legacy720
+          ? 1280 * 720
+          : 1920 * 1080
+        : 16_777_216;
       if (targetW > maxEdge || targetH > maxEdge || targetW * targetH > maxArea) {
         const capScale = Math.min(
           maxEdge / targetW,
@@ -1172,8 +1183,30 @@ export class CrispFrameRenderer {
   }
 
   private releaseHeldVideoFrame() {
-    // No-op: hardware `VideoFrame`s are now closed immediately after render on every platform
-    // so bounded decoder output pools (`Android AImageReader`, `Windows D3D11VA`, `VT`) never starve.
+    // On iOS < 17 (`isIosLegacy`), we defer closing the most recently painted VideoFrame by 1 frame
+    // so WebKit 16.4's async GPUProcess drawImage(VideoFrame) never races with synchronous close().
+    // All other platforms close synchronously in `presentAndRetainVideoFrame` so bounded decoder
+    // output pools (`Android AImageReader`, `Windows D3D11VA`, `VT`) never starve.
+    if (this.lastIosLegacyVideoFrame) {
+      const prev = this.lastIosLegacyVideoFrame;
+      this.lastIosLegacyVideoFrame = null;
+      try {
+        prev.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  public clear() {
+    this.releaseHeldVideoFrame();
+    if (this.ctx2d && this.canvas.width > 0 && this.canvas.height > 0) {
+      try {
+        this.ctx2d.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      } catch {
+        // ignore
+      }
+    }
   }
 
   private getCachedCssSize(): { width: number; height: number } {
@@ -2895,6 +2928,32 @@ void main() {
     hybridMask?: HybridVideoMaskMeta | null,
     present = true
   ) {
+    if (this.isIosLegacy) {
+      let renderSucceeded = false;
+      try {
+        this.renderVideoFrame(frame, sharpen, visibleW, visibleH, seq, hybridMask, present);
+        renderSucceeded = true;
+      } finally {
+        if (renderSucceeded) {
+          const prev = this.lastIosLegacyVideoFrame;
+          this.lastIosLegacyVideoFrame = frame;
+          if (prev && prev !== frame) {
+            try {
+              prev.close();
+            } catch {
+              // ignore
+            }
+          }
+        } else {
+          try {
+            frame.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return;
+    }
     try {
       this.renderVideoFrame(frame, sharpen, visibleW, visibleH, seq, hybridMask, present);
     } finally {

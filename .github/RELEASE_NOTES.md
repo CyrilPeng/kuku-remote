@@ -1,28 +1,24 @@
-# KuKu Remote `v0.1.9.055` (2026-12-29)
+# KuKu Remote `v0.1.9.064` (2026-12-31)
 
-**Merge Windows Default-desktop LockApp curtain probe (PR #128) and fix iOS 16 WebKit GPUProcess blur stall & white-screen crash (#127)**  
-*合入 Windows 锁屏 Default 桌面 LockApp 退幕探测（PR #128）并深度修复 iOS 16 WebKit GPUProcess 毛玻璃蒙版卡顿与白屏（#127）*
+**Complete 21/21 Windows NVENC SEH trampolines and thread-scoped VEH suppression, Auto-detect root vs rootless privileges in Linux headless installer and fix silent user-mode offline & Deduplicate custom-grouped devices in desktop sidebar and nest them under My Devices**  
+*补齐 Windows NVENC 全量 21 处 SEH 异常兜底与 VEH 线程抑制、Linux 无头服务器安装脚本自动识别 root / 非 root 权限并修复非管理员秒离线与修复桌面端左侧自定义分组设备重复显示并统一收纳至「我的设备」折叠区*
 
 ### 🐛 Bug Fixes
-- **`windows`**: Merge PR #128 (thanks @taogl88, Fixes #111): handle system LockApp.exe on the Default desktop during locked Windows sessions via a credential-free probe with 18s coalescing (still requiring a fresh Winlogon LogonUI verification before submission); also fix German 'neues ' password-change label exclusion and Windows path normalization in i18n:check.
-- **`ios`**: Fix iOS 16.4.x (#127) LAN frame-rate drop, network-info sheet blur bleed, and 'Idle Zero-Data' white-screen Jetsam crash: detect iOS < 17 natively and via UA to switch live-stage overlays and sheets to crisp opaque dark surfaces without real-time backdrop-filter (keeping frosted glass on iOS 17+), cap iOS < 17 2D Canvas backing to 2560x1440, and raise iOS/iPadOS WebCodecs in-flight decode depth from 2 to 4.
+- **`windows-nvenc`**: Fixed the v0.1.9.062 nvEncodeAPI64.dll+0x24230 initialization SEH crash (crash_03befead) by wrapping all 8 remaining init/query/error NVENC FFI calls in MSVC __try/__except trampolines (21/21 full coverage) and adding a lock-free thread-scoped first-chance VEH suppression guard in kuku-proto so caught driver faults never leave phantom crash signal files while preserving unhandled crash reporting.
+- **`linux-install`**: Unified Headless Server and Rootless UI modes across KuKu Remote and the web portal into a single auto-detecting command (removing hardcoded sudo); updated install-linux.sh / install.sh to auto-detect root or passwordless sudo and fall back seamlessly to rootless user-mode for non-root users, with loginctl linger checks, detached background daemon fallback when linger or systemd is unavailable, explicit --data-dir consistency, and post-start liveness verification with journal/log diagnostics.
+- **`ui-sidebar`**: Fixed custom-grouped devices appearing duplicated across My Devices, Virtual Devices, and Recent/Saved in the desktop sidebar: added partitionSidebarCustomGroups deduplication with unique device totals, nested custom groups and Ungrouped under My Devices with collapse clipping CSS, added proHome.subgroupUngrouped across 10 locales, and added 5 unit tests.
 
 ### 📋 中文更新说明
-- **[修复 · `windows`]** 合入 PR #128（感谢 @taogl88，Fixes #111）：修复部分 Windows 主机锁屏时钟位于 Default 桌面由系统 LockApp.exe 持有时自动解锁探针被提前拒绝的问题，仅在锁屏无密码探针下安全退幕并做 18 秒防抖（仍须由 Winlogon 焦点密码框校验授权）；同步修复德语密码修改排除词（neues ）单测及 Windows 下 i18n 校验路径反斜杠兼容。
-- **[修复 · `ios`]** 深度修复 iOS 16.4.x（#127）局域网控制掉帧、网络信息抽屉液态蒙版溢出与「静止免流」后白屏退首页问题：针对 iOS < 17 注入原生+UA 双重降级标记，在实时画面舞台悬浮条与底部抽屉切换高不透明深底禁用实时 backdrop-filter 模糊（iOS 17+ 保持毛玻璃）、将 iOS < 17 2D 画布上限收敛至 2560×1440 防 GPUProcess 显存溢出，并将 iOS/iPadOS WebCodecs 并发解码深度由 2 提升至 4 消除 XPC 往返掉帧。
-
-### 🙏 Community Contributors & Acknowledgements / 社区贡献致谢
-
-- **[@taogl88](https://github.com/taogl88)** ([#128](https://github.com/kukuvm/kuku-remote/pull/128)): Handle LockApp on the Default desktop before probing Winlogon for Windows lockscreen unlock (#111) · 修复 Windows 锁屏时钟位于 Default 桌面时 LockApp 退幕探测（#111）
+- **[修复 · `windows-nvenc`]** 修复 v0.1.9.062 上报的 nvEncodeAPI64.dll+0x24230 初始化阶段 SEH 崩溃（crash_03befead）：补齐 nvenc_seh.c 对全部 8 个遗漏初始化/查询/报错 FFI 的 MSVC __try/__except 跳板包裹（全量 21/21 覆盖），并在 kuku-proto 崩溃守护中新增无锁线程级 First-Chance VEH 抑制守卫，杜绝已拦截驱动异常残留假崩溃信号文件且保持真实未处理崩溃完整上报。
+- **[修复 · `linux-install`]** 统一客户端与官网的「无头服务器」与「免 sudo 用户态」入口为单一自动适配命令（移除无头命令硬编码 sudo）；install.sh 自动检测 root / 免密 sudo 并在普通非 root 环境下自动切换用户态部署；新增 loginctl linger 检测、无 linger/无 systemd 时自动切换后台脱离守护进程、显式 --data-dir 对齐及启动后存活校验与失败日志输出，根治非管理员运行后上线秒离线且无报错问题。
+- **[修复 · `ui-sidebar`]** 修复桌面端左侧设备栏中已加入自定义分组的设备在外层「我的设备」「虚拟设备」「最近/已保存」中重复显示的问题：新增 partitionSidebarCustomGroups 纯函数去重并按唯一设备计数，将自定义分组与「未分组」统一收纳进「我的设备」折叠层级，补齐折叠防穿透样式、10 语种 proHome.subgroupUngrouped 文案及 5 组边界单测。
 
 ### 📦 Official Build Artifacts & Verification
 
-- **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`, `kuku-remote-core-win-x64-0.1.9.055.exe.gz`
-- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.055-arm64.dmg`, `KuKu-Remote-macos-arm64-0.1.9.055.app.tar.gz`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
-- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.055-x64.dmg`, `KuKu-Remote-macos-x64-0.1.9.055.app.tar.gz`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
-- **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, `kuku-remote-core-linux-x64-0.1.9.055.gz`, static `kuku-remote-agent-*`, `kuku-linux-*`
+- **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`
+- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.064-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
+- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.064-x64.dmg`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
+- **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, static `kuku-remote-agent-*`, `kuku-linux-*`
 - **Android (`arm64-v8a`, fixed release keystore SHA-256)**: `full`, `controller`, `agent` APKs
 - **iOS / iPadOS 14+ (`arm64`)**: `KuKu-Remote-ios-arm64-unsigned.ipa`
-- **Split UI OTA (`UIBundle`)**: `ui-bundle-0.1.9.055.tar.gz`
-- **Web Remote Controller (`web-remote.kukuvm.com`)**: `web-remote-dist-0.1.9.055.tar.gz`
 - **Verification**: Every binary and Split OTA archive is accompanied by `.sha256`, `SHA256SUMS.txt`, and GitHub Build Provenance Attestation.

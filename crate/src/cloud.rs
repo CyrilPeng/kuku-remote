@@ -420,29 +420,32 @@ pub async fn probe_direct_endpoints(
             }
             let started = Instant::now();
             // S08 / GH #97: Upgrade direct endpoint probing from naive `GET /krp-probe` (which
-            // transparent proxies spoof with HTTP 400/502) to `probe_krp_endpoint_alive` requiring
-            // a real KRP WebSocket `101 Switching Protocols` + `X-KuKu-Host-Proof` handshake.
-            let res = if crate::ws::probe_krp_endpoint_alive(
+            // transparent proxies spoof with HTTP 400/502) to `probe_krp_endpoint_alive_detailed`
+            // requiring a real KRP WebSocket `101 Switching Protocols` + E2EE handshake while
+            // preserving structured `"timeout"` / `"connection_refused"` / `"not_krp"` reasons and
+            // skipping physical-NIC TUN-bypass headstarts on non-local RFC1918/overlay addresses.
+            let res = match crate::ws::probe_krp_endpoint_alive_detailed(
                 &normalized,
                 None,
                 clamped_timeout,
             )
             .await
             {
-                let ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-                DirectEndpointProbeResult {
-                    addr,
-                    reachable: true,
-                    rtt_ms: Some(ms.max(1)),
-                    error: None,
+                Ok(()) => {
+                    let ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    DirectEndpointProbeResult {
+                        addr,
+                        reachable: true,
+                        rtt_ms: Some(ms.max(1)),
+                        error: None,
+                    }
                 }
-            } else {
-                DirectEndpointProbeResult {
+                Err(err_code) => DirectEndpointProbeResult {
                     addr,
                     reachable: false,
                     rtt_ms: None,
-                    error: Some("not_krp".to_owned()),
-                }
+                    error: Some(err_code.to_owned()),
+                },
             };
             (idx, res)
         });
@@ -2854,6 +2857,22 @@ async fn resolve_self_hosted_peer_fast(
     }
 }
 
+/// Look up a saved peer without opening a session or announcing controller endpoints.
+pub async fn self_hosted_peer_presence(
+    sh: &SelfHostedRelayNode,
+    host_id: &str,
+    peer_code: &str,
+) -> Option<bool> {
+    let ws = kuku_proto::normalize_private_node_ws_url(&sh.ws_url).ok()?;
+    let key = kuku_proto::validate_self_hosted_access_key(sh.access_token.as_deref()).ok()?;
+    verify_self_hosted_pubkey_if_pinned(sh).await.ok()?;
+    match resolve_self_hosted_peer_fast(sh, &ws, &key, peer_code).await.ok()? {
+        SelfHostedPeerLookup::Found(peer) if peer.device_id == host_id => Some(true),
+        SelfHostedPeerLookup::ConfirmedOffline9Digit => Some(false),
+        _ => None,
+    }
+}
+
 /// Zero-login Smart Connect for self-hosted `kuku-relay` nodes:
 /// - Resolves the target peer's LAN / IPv6 / UPnP / STUN WAN candidates & pinned Ed25519 host key,
 /// - Executes the full Direct-P2P + Built-in STUN + `/v1/self-hosted/punch` NAT Hole-Punching +
@@ -4957,6 +4976,36 @@ where
     build_req(&cli).send().await.ok()
 }
 
+#[cfg(feature = "cloud")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountEmailChangeCodeResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default, alias = "targetEmail")]
+    pub target_email: String,
+    #[serde(default, alias = "expiresInSecs")]
+    pub expires_in_secs: u64,
+    #[serde(default, alias = "resendAfterSecs")]
+    pub resend_after_secs: u64,
+    #[serde(default, alias = "smtpOtpRequired")]
+    pub smtp_otp_required: bool,
+}
+
+#[cfg(feature = "cloud")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountEmailChangeResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default, alias = "hasPassword")]
+    pub has_password: bool,
+    #[serde(default, alias = "isOauthRelayEmail")]
+    pub is_oauth_relay_email: bool,
+}
+
 /// Async REST client talking to `services/KuKu Cloud`.
 #[cfg(feature = "cloud")]
 #[derive(Clone)]
@@ -5450,6 +5499,86 @@ impl CloudClient {
             return Err(Self::extract_err_message(status, &text));
         }
         Ok(())
+    }
+
+    pub async fn send_account_email_change_code(
+        &self,
+        access_token: &str,
+        new_email: &str,
+    ) -> Result<AccountEmailChangeCodeResponse, String> {
+        let payload = serde_json::json!({
+            "new_email": new_email.trim(),
+        });
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/auth/email/send-code"))
+                    .bearer_auth(access_token)
+                    .json(&payload)
+            })
+            .await
+            .map_err(|e| format!("send account email change code failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<AccountEmailChangeCodeResponse>()
+            .await
+            .map_err(|e| format!("decode email change code response failed: {e}"))
+    }
+
+    pub async fn change_account_email(
+        &self,
+        access_token: &str,
+        new_email: &str,
+        code: Option<&str>,
+        current_password: Option<&str>,
+        set_password: Option<&str>,
+        totp_code: Option<&str>,
+    ) -> Result<AccountEmailChangeResponse, String> {
+        let mut body = serde_json::Map::new();
+        body.insert(
+            "new_email".to_owned(),
+            serde_json::Value::String(new_email.trim().to_owned()),
+        );
+        if let Some(c) = code.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("code".to_owned(), serde_json::Value::String(c.to_owned()));
+        }
+        if let Some(p) = current_password.filter(|s| !s.is_empty()) {
+            body.insert(
+                "current_password".to_owned(),
+                serde_json::Value::String(p.to_owned()),
+            );
+        }
+        if let Some(p) = set_password.filter(|s| !s.is_empty()) {
+            body.insert(
+                "set_password".to_owned(),
+                serde_json::Value::String(p.to_owned()),
+            );
+        }
+        if let Some(t) = totp_code.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert(
+                "totp_code".to_owned(),
+                serde_json::Value::String(t.to_owned()),
+            );
+        }
+        let payload = serde_json::Value::Object(body);
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/auth/email/change"))
+                    .bearer_auth(access_token)
+                    .json(&payload)
+            })
+            .await
+            .map_err(|e| format!("change account email failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<AccountEmailChangeResponse>()
+            .await
+            .map_err(|e| format!("decode change account email response failed: {e}"))
     }
 
     pub async fn get_profile(
@@ -11639,6 +11768,95 @@ fn should_spawn_prflx_probe(
     spawned_prflx.insert(prflx_cand.to_owned())
 }
 
+/// Independent IPv4 and IPv6 `prflx` latch state for dual-stack UDP hole-punching.
+///
+/// Ensures an arriving IPv6 `prflx` packet never suppresses IPv4 Wave-0 punching,
+/// `role1_birthday_guard`, `wave 0..2` IPv4 probes, or `ctrl_punch_udp` registration into
+/// `VerifiedUdpPathStore` (and symmetrically that IPv4 `prflx` never blocks IPv6).
+pub struct DualStackPrflxLatch {
+    v4_tx: tokio::sync::watch::Sender<Option<std::net::SocketAddr>>,
+    v4_rx: tokio::sync::watch::Receiver<Option<std::net::SocketAddr>>,
+    v6_tx: tokio::sync::watch::Sender<Option<std::net::SocketAddr>>,
+    v6_rx: tokio::sync::watch::Receiver<Option<std::net::SocketAddr>>,
+}
+
+impl Default for DualStackPrflxLatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DualStackPrflxLatch {
+    pub fn new() -> Self {
+        let (v4_tx, v4_rx) = tokio::sync::watch::channel::<Option<std::net::SocketAddr>>(None);
+        let (v6_tx, v6_rx) = tokio::sync::watch::channel::<Option<std::net::SocketAddr>>(None);
+        Self {
+            v4_tx,
+            v4_rx,
+            v6_tx,
+            v6_rx,
+        }
+    }
+
+    pub fn v4_sender(&self) -> tokio::sync::watch::Sender<Option<std::net::SocketAddr>> {
+        self.v4_tx.clone()
+    }
+
+    pub fn v6_sender(&self) -> tokio::sync::watch::Sender<Option<std::net::SocketAddr>> {
+        self.v6_tx.clone()
+    }
+
+    pub fn v4_receiver(&self) -> tokio::sync::watch::Receiver<Option<std::net::SocketAddr>> {
+        self.v4_rx.clone()
+    }
+
+    pub fn v6_receiver(&self) -> tokio::sync::watch::Receiver<Option<std::net::SocketAddr>> {
+        self.v6_rx.clone()
+    }
+
+    /// Latches `sa` exclusively into its own address-family slot without touching the other family.
+    pub fn record(&self, sa: std::net::SocketAddr) -> bool {
+        let tx = if sa.is_ipv4() {
+            &self.v4_tx
+        } else {
+            &self.v6_tx
+        };
+        tx.send_if_modified(|cur| {
+            if cur.is_none() {
+                *cur = Some(sa);
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    pub fn latched_v4(&self) -> Option<std::net::SocketAddr> {
+        *self.v4_rx.borrow()
+    }
+
+    pub fn latched_v6(&self) -> Option<std::net::SocketAddr> {
+        *self.v6_rx.borrow()
+    }
+
+    /// Returns `true` when an `extra` `udp://` candidate matches the IP of an already-latched
+    /// `prflx` endpoint of the SAME address family, never suppressing the opposite family.
+    pub fn should_skip_extra_udp_addr(
+        latched_v4: Option<std::net::SocketAddr>,
+        latched_v6: Option<std::net::SocketAddr>,
+        cand: std::net::SocketAddr,
+    ) -> bool {
+        match cand.ip() {
+            std::net::IpAddr::V4(v4) => {
+                latched_v4.is_some_and(|p| p.ip() == std::net::IpAddr::V4(v4))
+            }
+            std::net::IpAddr::V6(v6) => {
+                latched_v6.is_some_and(|p| p.ip() == std::net::IpAddr::V6(v6))
+            }
+        }
+    }
+}
+
 fn compute_punch_stun_timeout(
     locality: PeerLanLocality,
     has_same_subnet_lan_punch: bool,
@@ -12477,6 +12695,8 @@ async fn smart_connect_mesh_node_internal_unboxed(
         stun_ms: std::sync::atomic::AtomicU64,
         punch_ready_cands: std::sync::atomic::AtomicUsize,
         prflx_arrived: Arc<std::sync::atomic::AtomicBool>,
+        prflx_v4_arrived: Arc<std::sync::atomic::AtomicBool>,
+        prflx_v6_arrived: Arc<std::sync::atomic::AtomicBool>,
         failure_reason: std::sync::Mutex<Option<String>>,
         probe_err_samples: std::sync::Mutex<Vec<((&'static str, &'static str), String)>>,
         lan_beacon_state: std::sync::atomic::AtomicU8,
@@ -12484,6 +12704,17 @@ async fn smart_connect_mesh_node_internal_unboxed(
         emitted: std::sync::atomic::AtomicBool,
     }
     impl P2pDiagStats {
+        fn mark_prflx_arrived(&self, sa: std::net::SocketAddr) {
+            self.prflx_arrived
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            if sa.is_ipv4() {
+                self.prflx_v4_arrived
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.prflx_v6_arrived
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         fn set_failure(&self, reason: &str) {
             if let Ok(mut g) = self.failure_reason.lock()
                 && g.is_none()
@@ -12557,6 +12788,12 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 .punch_ready_cands
                 .load(std::sync::atomic::Ordering::Relaxed);
             let prflx = self.prflx_arrived.load(std::sync::atomic::Ordering::Relaxed);
+            let prflx_v4 = self
+                .prflx_v4_arrived
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let prflx_v6 = self
+                .prflx_v6_arrived
+                .load(std::sync::atomic::Ordering::Relaxed);
             let err_str = self
                 .failure_reason
                 .lock()
@@ -12568,11 +12805,30 @@ async fn smart_connect_mesh_node_internal_unboxed(
             } else {
                 kuku_proto::DiagLevel::Warn
             };
+            let probe_errs_suffix = if !outcome.starts_with("direct_p2p") {
+                let raw = self.format_probe_errs();
+                if raw != "[]" {
+                    let truncated = if raw.len() > 384 {
+                        let mut end = 384;
+                        while end > 0 && !raw.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        format!("{}...]", &raw[..end])
+                    } else {
+                        raw
+                    };
+                    format!(" probe_errs={truncated}")
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
             kuku_proto::record_diag(
                 level,
                 "net.p2p",
                 &format!(
-                    "smart_connect target={target_id} outcome={outcome} stun_cands={stun_cands} stun_ms={stun_ms} punch_ready={punch_ready} prflx={prflx} err={err_str}"
+                    "smart_connect target={target_id} outcome={outcome} stun_cands={stun_cands} stun_ms={stun_ms} punch_ready={punch_ready} prflx={prflx} prflx_v4={prflx_v4} prflx_v6={prflx_v6} err={err_str}{probe_errs_suffix}"
                 ),
             );
         }
@@ -12618,7 +12874,8 @@ async fn smart_connect_mesh_node_internal_unboxed(
             tokio::sync::mpsc::unbounded_channel::<std::net::SocketAddr>();
         let (simul_ws_tx, mut simul_ws_rx) =
             tokio::sync::mpsc::unbounded_channel::<(std::net::SocketAddr, crate::ws::WsUpgrade)>();
-        let mut latched_prflx_addr: Option<String> = None;
+        let mut latched_prflx_v4_addr: Option<String> = None;
+        let mut latched_prflx_v6_addr: Option<String> = None;
         let mut lingering_rx_guard: Option<(
             AbortOnDrop<Option<std::net::SocketAddr>>,
             tokio::sync::watch::Sender<bool>,
@@ -12916,7 +13173,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     None
                 };
                 if cloud_auth.is_none() && sh_p.is_none() {
-                    return (Vec::new(), None, None, Vec::new(), Vec::new());
+                    return (Vec::new(), None, None, None, Vec::new(), Vec::new());
                 }
                 #[cfg(feature = "cloud")]
                 if let Some((ref c, _)) = cloud_auth {
@@ -13426,8 +13683,11 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 };
                 let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
                 let (stop_rx_guard_tx, stop_rx_guard_rx) = tokio::sync::watch::channel(false);
-                let (prflx_found_tx, mut prflx_found_rx) =
-                    tokio::sync::watch::channel::<Option<std::net::SocketAddr>>(None);
+                let prflx_latch = DualStackPrflxLatch::new();
+                let prflx_v4_found_tx = prflx_latch.v4_sender();
+                let mut prflx_v4_found_rx = prflx_latch.v4_receiver();
+                let prflx_v6_found_tx = prflx_latch.v6_sender();
+                let prflx_v6_found_rx = prflx_latch.v6_receiver();
                 struct MuxWaiterCleanup {
                     mux: Option<Arc<crate::udp_fast::HostUdpMux>>,
                     token: u64,
@@ -13447,22 +13707,25 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     let mut mux_rx = mux.register_outbound_punch_waiter(punch_token);
                     let mux_c = Arc::clone(mux);
                     let prflx_tx_m = prflx_tx_punch.clone();
-                    let found_tx_m = prflx_found_tx.clone();
+                    let found_v4_tx_m = prflx_v4_found_tx.clone();
+                    let found_v6_tx_m = prflx_v6_found_tx.clone();
                     let diag_m = Arc::clone(&diag_punch);
                     let verified_store_mux = Arc::clone(&verified_store_punch);
                     let mut stop_m = stop_rx.clone();
                     tokio::spawn(async move {
+                        let mut got_v4: Option<std::net::SocketAddr> = None;
+                        let mut got_v6: Option<std::net::SocketAddr> = None;
                         loop {
                             let src: std::net::SocketAddr = tokio::select! {
                                 res = stop_m.changed() => {
                                     if res.is_err() || *stop_m.borrow() {
-                                        return None;
+                                        return (got_v4, got_v6);
                                     }
                                     continue;
                                 }
                                 r = mux_rx.recv() => match r {
                                     Some(sa) => sa,
-                                    None => return None,
+                                    None => return (got_v4, got_v6),
                                 }
                             };
                             if src.port() == 0
@@ -13472,24 +13735,41 @@ async fn smart_connect_mesh_node_internal_unboxed(
                             {
                                 continue;
                             }
-                            diag_m
-                                .prflx_arrived
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                            diag_m.mark_prflx_arrived(src);
                             verified_store_mux.insert_mux_path(
                                 src,
                                 Arc::clone(&mux_c),
                                 Some(punch_token),
                             );
                             let _ = prflx_tx_m.send(src);
-                            let _ = found_tx_m.send_if_modified(|cur| {
-                                if cur.is_none() {
-                                    *cur = Some(src);
-                                    true
-                                } else {
-                                    false
+                            if src.is_ipv4() {
+                                if got_v4.is_none() {
+                                    got_v4 = Some(src);
                                 }
-                            });
-                            return Some(src);
+                                let _ = found_v4_tx_m.send_if_modified(|cur| {
+                                    if cur.is_none() {
+                                        *cur = Some(src);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                            } else {
+                                if got_v6.is_none() {
+                                    got_v6 = Some(src);
+                                }
+                                let _ = found_v6_tx_m.send_if_modified(|cur| {
+                                    if cur.is_none() {
+                                        *cur = Some(src);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                            }
+                            if got_v4.is_some() && got_v6.is_some() {
+                                return (got_v4, got_v6);
+                            }
                         }
                     })
                 }));
@@ -13512,7 +13792,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                             known_wan_ips: initial_known_wan_ips.clone(),
                             target_is_loopback,
                             prflx_tx: prflx_tx_punch.clone(),
-                            found_tx: prflx_found_tx.clone(),
+                            found_tx: prflx_v4_found_tx.clone(),
                             stop_rx: stop_rx_guard_rx,
                             prflx_arrived_flag: Some(Arc::clone(&diag_punch.prflx_arrived)),
                         },
@@ -13528,7 +13808,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                 known_wan_ips: initial_known_wan_ips,
                                 target_is_loopback,
                                 prflx_tx: prflx_tx_punch.clone(),
-                                found_tx: prflx_found_tx.clone(),
+                                found_tx: prflx_v6_found_tx.clone(),
                                 stop_rx: stop_v6_rx_rx,
                                 prflx_arrived_flag: Some(Arc::clone(&diag_punch.prflx_arrived)),
                             },
@@ -13889,7 +14169,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                 punch_token,
                                 target_is_loopback,
                                 prflx_tx_punch.clone(),
-                                prflx_found_tx.clone(),
+                                prflx_v4_found_tx.clone(),
                                 stop_rx.clone(),
                                 Arc::clone(&verified_store_punch),
                             )
@@ -13899,7 +14179,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                 punch_token,
                                 target_is_loopback,
                                 prflx_tx_punch.clone(),
-                                prflx_found_tx.clone(),
+                                prflx_v4_found_tx.clone(),
                                 stop_rx.clone(),
                                 Some(32),
                                 Some(host_nat_hint.stride),
@@ -13930,9 +14210,11 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     None
                 });
 
-                // Fire an immediate wave-0 stride/direct probe while rx_abort_guard is still listening
-                // so fast SymmetricEasy / Cone prflx responses latch before dial_host_direct begins.
-                if prflx_found_rx.borrow().is_none()
+                // Fire an immediate wave-0 IPv4 stride/direct probe while rx_abort_guard is still
+                // listening so fast SymmetricEasy / Cone IPv4 prflx responses latch before
+                // dial_host_direct begins. Strictly gated on IPv4 `prflx_v4_found_rx` so an early
+                // IPv6 `prflx` never aborts IPv4 punching!
+                if prflx_v4_found_rx.borrow().is_none()
                     && !same_wan_known_non_hairpin
                     && !fast_converge_relay
                     && (ctrl_is_sym_hard
@@ -13988,19 +14270,21 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     };
                     let _ = tokio::time::timeout(
                         Duration::from_millis(catch_ms),
-                        prflx_found_rx.wait_for(|v| v.is_some()),
+                        prflx_v4_found_rx.wait_for(|v| v.is_some()),
                     )
                     .await;
                 }
 
                 let _ = stop_tx.send(true);
-                let mut latched_prflx = *prflx_found_rx.borrow();
+                let mut latched_prflx_v4 = *prflx_v4_found_rx.borrow();
+                let mut latched_prflx_v6 = *prflx_v6_found_rx.borrow();
                 if rx_abort_guard.0.as_ref().is_some_and(|h| h.is_finished())
                     && let Some(jh) = rx_abort_guard.0.take()
                     && let Some(sa) = jh.await.ok().flatten()
-                    && latched_prflx.is_none()
+                    && sa.is_ipv4()
+                    && latched_prflx_v4.is_none()
                 {
-                    latched_prflx = Some(sa);
+                    latched_prflx_v4 = Some(sa);
                 }
                 if rx_v6_abort_guard
                     .0
@@ -14008,24 +14292,27 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     .is_some_and(|h| h.is_finished())
                     && let Some(jh) = rx_v6_abort_guard.0.take()
                     && let Some(sa) = jh.await.ok().flatten()
-                    && latched_prflx.is_none()
+                    && sa.is_ipv6()
+                    && latched_prflx_v6.is_none()
                 {
-                    latched_prflx = Some(sa);
+                    latched_prflx_v6 = Some(sa);
                 }
                 if let Some(mjh) = mux_prflx_task_guard.0.take()
-                    && let Some(sa) = mjh.await.ok().flatten()
-                    && latched_prflx.is_none()
+                    && let Ok((mv4, mv6)) = mjh.await
                 {
-                    latched_prflx = Some(sa);
+                    if latched_prflx_v4.is_none() {
+                        latched_prflx_v4 = mv4;
+                    }
+                    if latched_prflx_v6.is_none() {
+                        latched_prflx_v6 = mv6;
+                    }
                 }
                 if let Some(bjh) = role1_birthday_guard.0.take()
                     && let Some(sa) = bjh.await.ok().flatten()
                 {
-                    diag_punch
-                        .prflx_arrived
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                    if latched_prflx.is_none() {
-                        latched_prflx = Some(sa);
+                    diag_punch.mark_prflx_arrived(sa);
+                    if sa.is_ipv4() && latched_prflx_v4.is_none() {
+                        latched_prflx_v4 = Some(sa);
                     }
                 }
 
@@ -14039,7 +14326,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         })
                     });
                 if same_wan_after_rpc
-                    && latched_prflx.is_none()
+                    && latched_prflx_v4.is_none()
                     && ctrl_nat_report.hairpin == crate::preflight::HairpinSupport::Unknown
                     && let Some(ref psock) = ctrl_punch_udp
                     && let Some(first_stun) = discovered_stun_cands.first()
@@ -14096,9 +14383,13 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 }
                 let base_nonce = rand::random::<u64>();
                 let mut wan_probed_targets: Vec<std::net::SocketAddr> = Vec::new();
+                let mut v6_probed_targets: Vec<std::net::SocketAddr> = Vec::new();
                 for wave in 0..2u64 {
-                    if latched_prflx.is_none() {
-                        latched_prflx = *prflx_found_rx.borrow();
+                    if latched_prflx_v4.is_none() {
+                        latched_prflx_v4 = *prflx_v4_found_rx.borrow();
+                    }
+                    if latched_prflx_v6.is_none() {
+                        latched_prflx_v6 = *prflx_v6_found_rx.borrow();
                     }
                     if wave > 0 {
                         tokio::time::sleep(Duration::from_millis(12)).await;
@@ -14109,8 +14400,11 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     );
                     let mut sent_any_wave = false;
                     for cand in &all_host_cands {
-                        if latched_prflx.is_none() {
-                            latched_prflx = *prflx_found_rx.borrow();
+                        if latched_prflx_v4.is_none() {
+                            latched_prflx_v4 = *prflx_v4_found_rx.borrow();
+                        }
+                        if latched_prflx_v6.is_none() {
+                            latched_prflx_v6 = *prflx_v6_found_rx.borrow();
                         }
                         let Some(body) = cand.strip_prefix("udp://") else {
                             continue;
@@ -14150,7 +14444,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                             );
                                         }
                                     }
-                                } else if latched_prflx.is_none()
+                                } else if latched_prflx_v4.is_none()
                                     && let Some(ref wan_psock) = ctrl_punch_udp
                                 {
                                     let _ = wan_psock.send_to(&probe_pkt, host_udp_sa).await;
@@ -14196,29 +14490,13 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                 }
                             }
                             std::net::IpAddr::V6(_) => {
-                                if let Some(ref v6_psock) = ctrl_punch_udp_v6 {
+                                if latched_prflx_v6.is_none()
+                                    && let Some(ref v6_psock) = ctrl_punch_udp_v6
+                                {
                                     let _ = v6_psock.send_to(&probe_pkt, host_udp_sa).await;
                                     sent_any_wave = true;
-                                    if wave == 0 {
-                                        // Stop & join `rx_v6_abort_guard` before stashing `v6_psock` so
-                                        // no concurrent `recv_from()` race steals the return handshake.
-                                        let _ = stop_v6_rx_tx.send(true);
-                                        if let Some(jh) = rx_v6_abort_guard.0.take()
-                                            && let Some(sa) = jh.await.ok().flatten()
-                                            && latched_prflx.is_none()
-                                        {
-                                            latched_prflx = Some(sa);
-                                        }
-                                        if latched_prflx.is_none() {
-                                            verified_store_punch.insert_path(
-                                                crate::p2p::candidate::VerifiedUdpPath::new(
-                                                    Arc::clone(v6_psock),
-                                                    host_udp_sa,
-                                                    Some(punch_token),
-                                                    kuku_proto::P2pRouteClassWire::PhysicalWan,
-                                                ),
-                                            );
-                                        }
+                                    if wave == 0 && !v6_probed_targets.contains(&host_udp_sa) {
+                                        v6_probed_targets.push(host_udp_sa);
                                     }
                                 }
                             }
@@ -14228,17 +14506,44 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         break;
                     }
                 }
-                if latched_prflx.is_none() {
-                    latched_prflx = *prflx_found_rx.borrow();
+                if latched_prflx_v4.is_none() {
+                    latched_prflx_v4 = *prflx_v4_found_rx.borrow();
                 }
+                if latched_prflx_v6.is_none() {
+                    latched_prflx_v6 = *prflx_v6_found_rx.borrow();
+                }
+                // Stop & join `rx_v6_abort_guard` BEFORE stashing `ctrl_punch_udp_v6` so no
+                // concurrent `recv_from()` race can steal the host's return `SYN-ACK`.
                 let _ = stop_v6_rx_tx.send(true);
                 if let Some(jh) = rx_v6_abort_guard.0.take()
                     && let Some(sa) = jh.await.ok().flatten()
-                    && latched_prflx.is_none()
+                    && sa.is_ipv6()
+                    && latched_prflx_v6.is_none()
                 {
-                    latched_prflx = Some(sa);
+                    latched_prflx_v6 = Some(sa);
                 }
-                let returning_rx_guard = if latched_prflx.is_some() {
+                if latched_prflx_v6.is_none()
+                    && !v6_probed_targets.is_empty()
+                    && let Some(ref v6_psock) = ctrl_punch_udp_v6
+                {
+                    for &target_sa in &v6_probed_targets {
+                        let siblings: Vec<std::net::SocketAddr> = v6_probed_targets
+                            .iter()
+                            .copied()
+                            .filter(|&sa| sa != target_sa)
+                            .collect();
+                        verified_store_punch.insert_path(
+                            crate::p2p::candidate::VerifiedUdpPath::new(
+                                Arc::clone(v6_psock),
+                                target_sa,
+                                Some(punch_token),
+                                kuku_proto::P2pRouteClassWire::PhysicalWan,
+                            )
+                            .with_siblings_and_stride(siblings, None),
+                        );
+                    }
+                }
+                let returning_rx_guard = if latched_prflx_v4.is_some() {
                     let _ = stop_rx_guard_tx.send(true);
                     if let Some(jh) = rx_abort_guard.0.take() {
                         let _ = jh.await;
@@ -14250,10 +14555,11 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     let _ = stop_rx_guard_tx.send(true);
                     if let Some(jh) = rx_abort_guard.0.take()
                         && let Some(sa) = jh.await.ok().flatten()
+                        && sa.is_ipv4()
                     {
-                        latched_prflx = Some(sa);
+                        latched_prflx_v4 = Some(sa);
                     }
-                    if latched_prflx.is_none()
+                    if latched_prflx_v4.is_none()
                         && let Some(ref wan_psock) = ctrl_punch_udp
                     {
                         let stride_opt = (host_nat_hint.stride != 0
@@ -14286,15 +14592,23 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     let _ = stop_rx_guard_tx.send(true);
                     if let Some(jh) = rx_abort_guard.0.take()
                         && let Some(sa) = jh.await.ok().flatten()
-                        && latched_prflx.is_none()
+                        && sa.is_ipv4()
+                        && latched_prflx_v4.is_none()
                     {
-                        latched_prflx = Some(sa);
+                        latched_prflx_v4 = Some(sa);
                     }
                     None
                 };
+                if let Some(sa) = latched_prflx_v4 {
+                    diag_punch.mark_prflx_arrived(sa);
+                }
+                if let Some(sa) = latched_prflx_v6 {
+                    diag_punch.mark_prflx_arrived(sa);
+                }
                 (
                     all_host_cands,
-                    latched_prflx,
+                    latched_prflx_v4,
+                    latched_prflx_v6,
                     returning_rx_guard,
                     ctrl_tcp_listeners_keepalive,
                     ctrl_tcp_simul_handles,
@@ -14592,14 +14906,19 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     }
                 }
                 Some(prflx_sa) = prflx_rx.recv() => {
-                    prflx_grace_armed = false;
-                    if let Some((mut guard, stop_tx)) = lingering_rx_guard.take() {
-                        let _ = stop_tx.send(true);
-                        // Listener task already finished after sending `prflx_sa` and stashing `rx_sock`.
-                        let _ = guard.0.take();
-                    }
+                    p2p_diag_for_direct.mark_prflx_arrived(prflx_sa);
                     let prflx_cand = format!("udp://{prflx_sa}");
-                    latched_prflx_addr = Some(prflx_cand.clone());
+                    if prflx_sa.is_ipv4() {
+                        prflx_grace_armed = false;
+                        if let Some((mut guard, stop_tx)) = lingering_rx_guard.take() {
+                            let _ = stop_tx.send(true);
+                            // Listener task already finished after sending `prflx_sa` and stashing `rx_sock`.
+                            let _ = guard.0.take();
+                        }
+                        latched_prflx_v4_addr = Some(prflx_cand.clone());
+                    } else {
+                        latched_prflx_v6_addr = Some(prflx_cand.clone());
+                    }
                     if should_spawn_prflx_probe(&mut tried, &mut spawned_prflx, &prflx_cand) {
                         spawn_probe(&mut set, prflx_cand, None, false);
                     }
@@ -14610,20 +14929,30 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         let _ = stop_tx.send(true);
                     }
                 }
-                (extra, latched_prflx, returned_rx_guard, tcp_listeners, tcp_simul_handles) = &mut punch_fut, if punch_pending => {
+                (extra, latched_prflx_v4, latched_prflx_v6, returned_rx_guard, tcp_listeners, tcp_simul_handles) = &mut punch_fut, if punch_pending => {
                     punch_pending = false;
                     lingering_rx_guard = returned_rx_guard;
                     _ctrl_tcp_listeners_keepalive = tcp_listeners;
                     _ctrl_tcp_simul_handles = AbortHandlesOnDrop(tcp_simul_handles);
-                    if lingering_rx_guard.is_some() && latched_prflx.is_none() {
+                    if lingering_rx_guard.is_some()
+                        && latched_prflx_v4.is_none()
+                        && latched_prflx_v4_addr.is_none()
+                    {
                         prflx_grace_armed = true;
                         prflx_grace_sleep
                             .as_mut()
                             .reset(tokio::time::Instant::now() + Duration::from_millis(1200));
                     }
-                    if let Some(prflx_sa) = latched_prflx {
+                    if let Some(prflx_sa) = latched_prflx_v4 {
                         let prflx_cand = format!("udp://{prflx_sa}");
-                        latched_prflx_addr = Some(prflx_cand.clone());
+                        latched_prflx_v4_addr = Some(prflx_cand.clone());
+                        if should_spawn_prflx_probe(&mut tried, &mut spawned_prflx, &prflx_cand) {
+                            spawn_probe(&mut set, prflx_cand, None, false);
+                        }
+                    }
+                    if let Some(prflx_sa) = latched_prflx_v6 {
+                        let prflx_cand = format!("udp://{prflx_sa}");
+                        latched_prflx_v6_addr = Some(prflx_cand.clone());
                         if should_spawn_prflx_probe(&mut tried, &mut spawned_prflx, &prflx_cand) {
                             spawn_probe(&mut set, prflx_cand, None, false);
                         }
@@ -14632,23 +14961,25 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         || extra.iter().any(is_routable_wan_or_overlay_punch_cand);
                     let mut spawned_extra: HashSet<String> = HashSet::new();
                     let mut routed_rfc1918_punch_spawned = 0usize;
-                    let prflx_v4_ip = latched_prflx_addr
+                    let latched_v4_sa = latched_prflx_v4_addr
                         .as_deref()
                         .and_then(|s| s.strip_prefix("udp://"))
-                        .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
-                        .and_then(|sa| match sa.ip() {
-                            std::net::IpAddr::V4(v4) => Some(v4),
-                            std::net::IpAddr::V6(_) => None,
-                        });
+                        .and_then(|s| s.parse::<std::net::SocketAddr>().ok());
+                    let latched_v6_sa = latched_prflx_v6_addr
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("udp://"))
+                        .and_then(|s| s.parse::<std::net::SocketAddr>().ok());
                     for a in extra {
                         if a.is_empty() || a.ends_with(":0") || !spawned_extra.insert(a.clone()) {
                             continue;
                         }
-                        if let Some(p_v4) = prflx_v4_ip
-                            && let Some(body) = a.strip_prefix("udp://")
-                            && body
-                                .parse::<std::net::SocketAddr>()
-                                .is_ok_and(|sa| sa.ip() == std::net::IpAddr::V4(p_v4))
+                        if let Some(body) = a.strip_prefix("udp://")
+                            && let Ok(sa) = body.parse::<std::net::SocketAddr>()
+                            && DualStackPrflxLatch::should_skip_extra_udp_addr(
+                                latched_v4_sa,
+                                latched_v6_sa,
+                                sa,
+                            )
                         {
                             continue;
                         }
@@ -14696,7 +15027,8 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         // `ctrl_punch_udp_v6` sockets whose 4-tuple pinholes just opened on the Host
                         // are claimed even when an earlier un-punched `t=0ms` probe saw the same `ip:port`!
                         let is_freshly_punched_udp = a.starts_with("udp://")
-                            && latched_prflx_addr.as_deref() != Some(a.as_str());
+                            && latched_prflx_v4_addr.as_deref() != Some(a.as_str())
+                            && latched_prflx_v6_addr.as_deref() != Some(a.as_str());
                         if tried.insert(a.clone()) || is_freshly_punched_udp {
                             spawn_probe(&mut set, a, None, false);
                         }
@@ -21353,7 +21685,7 @@ mod tests {
         assert_eq!(results[1].error.as_deref(), Some("invalid_addr"));
         assert_eq!(results[2].addr, spoof_addr);
         assert!(!results[2].reachable);
-        assert_eq!(results[2].error.as_deref(), Some("not_krp"));
+        assert_eq!(results[2].error.as_deref(), Some("timeout"));
         assert_eq!(results[3].addr, eof_addr);
         assert!(!results[3].reachable);
         assert_eq!(results[3].error.as_deref(), Some("not_krp"));

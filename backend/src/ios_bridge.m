@@ -2006,13 +2006,20 @@ char *kuku_ios_decode_qr_rgba(const uint8_t *rgba, uint32_t width, uint32_t heig
 // MARK: - FaceID / TouchID Biometrics (Strictly Main-Thread Initiated, Deadlock-Free)
 
 int kuku_ios_biometric_available(void) {
-    __block int avail = 0;
-    (void)kuku_run_on_main_bounded(1500, ^{
-        LAContext *ctx = [[LAContext alloc] init];
-        NSError *err = nil;
-        avail = [ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&err] ? 1 : 0;
-        [ctx invalidate];
-    });
+    // `LAContext::canEvaluatePolicy:error:` is thread-safe and performs a synchronous
+    // LocalAuthentication XPC query to `coreauthd`. Run it directly on the caller's
+    // `spawn_blocking` worker thread (never bouncing onto or blocking `tao`'s main thread).
+    int avail = 0;
+    @autoreleasepool {
+        @try {
+            LAContext *ctx = [[LAContext alloc] init];
+            NSError *err = nil;
+            avail = [ctx canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&err] ? 1 : 0;
+            [ctx invalidate];
+        } @catch (NSException * __unused ex) {
+            avail = 0;
+        }
+    }
     return avail;
 }
 
@@ -2926,7 +2933,10 @@ typedef BOOL (*kuku_vc_bool_imp_t)(id, SEL);
 typedef UIStatusBarStyle (*kuku_vc_status_bar_style_imp_t)(id, SEL);
 typedef UIRectEdge (*kuku_vc_rect_edge_imp_t)(id, SEL);
 typedef void (*kuku_vc_presses_imp_t)(id, SEL, NSSet<UIPress *> *, UIPressesEvent *);
+typedef void (*kuku_vc_void_imp_t)(id, SEL);
+typedef void (*kuku_vc_transition_imp_t)(id, SEL, CGSize, id<UIViewControllerTransitionCoordinator>);
 typedef void (*kuku_wk_eval_js_imp_t)(id, SEL, NSString *, void (^)(id, NSError *));
+static void kuku_ios_sync_safe_area_css_vars_on_main(UIView *webView);
 
 static UIView *kuku_ios_find_wkwebview_in_view_on_main(UIView *root, Class wkCls) {
     if (!root || !wkCls) return nil;
@@ -3402,6 +3412,82 @@ static void kuku_ios_install_vc_swizzle_on_main(UIViewController *rootVC) {
         }
     });
     kuku_ios_swizzle_vc_method(vcClass, selPressCancelled, newPressCancelledImp, &origPressCancelled);
+
+    // Sync `--kuku-safe-{top,right,bottom,left}` whenever physical device rotation or Dynamic
+    // Island safe-area insets change (not only on button-triggered rotation), fixing iOS 16
+    // WKWebView stale `env(safe-area-inset-left)` left-edge occlusion (#127).
+    // Defer via `kuku_run_on_main_async` so `evaluateJavaScript:` NEVER runs synchronously inside
+    // UIKit's safe-area / CoreAnimation layout pass (BUG-CR-11).
+    SEL selSafeArea = @selector(viewSafeAreaInsetsDidChange);
+    __block IMP origSafeArea = NULL;
+    IMP newSafeAreaImp = imp_implementationWithBlock(^void(id selfObj) {
+        if (origSafeArea) {
+            ((kuku_vc_void_imp_t)(void *)origSafeArea)(selfObj, selSafeArea);
+        }
+        if (kuku_ios_is_target_root_vc(selfObj)) {
+            kuku_run_on_main_async(^{
+                kuku_ios_sync_safe_area_css_vars_on_main(kuku_ios_find_active_wkwebview_on_main());
+            });
+        }
+    });
+    kuku_ios_swizzle_vc_method(vcClass, selSafeArea, newSafeAreaImp, &origSafeArea);
+
+    SEL selTransition = @selector(viewWillTransitionToSize:withTransitionCoordinator:);
+    __block IMP origTransition = NULL;
+    IMP newTransitionImp = imp_implementationWithBlock(
+        ^void(id selfObj, CGSize size, id<UIViewControllerTransitionCoordinator> coordinator) {
+            if (origTransition) {
+                ((kuku_vc_transition_imp_t)(void *)origTransition)(
+                    selfObj, selTransition, size, coordinator
+                );
+            }
+            if (kuku_ios_is_target_root_vc(selfObj)) {
+                if (coordinator) {
+                    [coordinator animateAlongsideTransition:nil completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
+                        kuku_run_on_main_async(^{
+                            kuku_ios_sync_safe_area_css_vars_on_main(kuku_ios_find_active_wkwebview_on_main());
+                            kuku_ios_eval_js_on_main(@"window.dispatchEvent(new Event('resize'));");
+                        });
+                    }];
+                } else {
+                    dispatch_after(
+                        dispatch_time(DISPATCH_TIME_NOW, 180 * (int64_t)NSEC_PER_MSEC),
+                        dispatch_get_main_queue(),
+                        ^{
+                            kuku_ios_sync_safe_area_css_vars_on_main(kuku_ios_find_active_wkwebview_on_main());
+                            kuku_ios_eval_js_on_main(@"window.dispatchEvent(new Event('resize'));");
+                        }
+                    );
+                }
+            }
+        }
+    );
+    kuku_ios_swizzle_vc_method(vcClass, selTransition, newTransitionImp, &origTransition);
+
+    static dispatch_once_t orientNotifOnce;
+    dispatch_once(&orientNotifOnce, ^{
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIDeviceOrientationDidChangeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+                        static const int64_t kOrientResyncDelaysMs[3] = { 120, 350, 650 };
+                        for (size_t i = 0; i < 3; i++) {
+                            dispatch_after(
+                                dispatch_time(
+                                    DISPATCH_TIME_NOW,
+                                    kOrientResyncDelaysMs[i] * (int64_t)NSEC_PER_MSEC
+                                ),
+                                dispatch_get_main_queue(),
+                                ^{
+                                    kuku_ios_sync_safe_area_css_vars_on_main(
+                                        kuku_ios_find_active_wkwebview_on_main()
+                                    );
+                                }
+                            );
+                        }
+                    }];
+    });
 }
 
 static UIInterfaceOrientationMask kuku_ios_allowed_mask_for_current_mode(UIWindow *win) {
@@ -3835,11 +3921,40 @@ static void kuku_ios_sync_safe_area_css_vars_on_main(UIView *webView) {
     if (!win && !webView) {
         return;
     }
-    UIEdgeInsets insets = win ? win.safeAreaInsets : webView.safeAreaInsets;
-    double top = insets.top > 0.0 ? (double)insets.top : 0.0;
-    double right = insets.right > 0.0 ? (double)insets.right : 0.0;
-    double bottom = insets.bottom > 0.0 ? (double)insets.bottom : 0.0;
-    double left = insets.left > 0.0 ? (double)insets.left : 0.0;
+    UIEdgeInsets winInsets = win ? win.safeAreaInsets : UIEdgeInsetsZero;
+    UIEdgeInsets wvInsets = webView ? webView.safeAreaInsets : UIEdgeInsetsZero;
+    CGFloat topF = MAX(winInsets.top, wvInsets.top);
+    CGFloat rightF = MAX(winInsets.right, wvInsets.right);
+    CGFloat bottomF = MAX(winInsets.bottom, wvInsets.bottom);
+    CGFloat leftF = MAX(winInsets.left, wvInsets.left);
+
+    static CGFloat g_kuku_max_portrait_top_inset = 0.0;
+    UIWindowScene *ws = win ? win.windowScene : nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    UIInterfaceOrientation sceneOrient = ws ? ws.interfaceOrientation : UIInterfaceOrientationUnknown;
+#pragma clang diagnostic pop
+    if (UIInterfaceOrientationIsPortrait(sceneOrient) ||
+        (sceneOrient == UIInterfaceOrientationUnknown && win && win.bounds.size.height >= win.bounds.size.width)) {
+        if (topF > g_kuku_max_portrait_top_inset) {
+            g_kuku_max_portrait_top_inset = topF;
+        }
+    }
+    if ((UIInterfaceOrientationIsLandscape(sceneOrient) ||
+         (sceneOrient == UIInterfaceOrientationUnknown && win && win.bounds.size.width > win.bounds.size.height)) &&
+        MAX(leftF, rightF) < 1.0 &&
+        [UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone &&
+        g_kuku_max_portrait_top_inset >= 44.0) {
+        // Dynamic Island / FaceID iPhone landscape safety floor (#127): never let stale
+        // UIWindow/WKWebView insets collapse `--kuku-safe-left`/`--kuku-safe-right` to 0px.
+        leftF = g_kuku_max_portrait_top_inset;
+        rightF = g_kuku_max_portrait_top_inset;
+    }
+
+    double top = topF > 0.0 ? (double)topF : 0.0;
+    double right = rightF > 0.0 ? (double)rightF : 0.0;
+    double bottom = bottomF > 0.0 ? (double)bottomF : 0.0;
+    double left = leftF > 0.0 ? (double)leftF : 0.0;
     BOOL isLegacyBackdrop = ([NSProcessInfo processInfo].operatingSystemVersion.majorVersion < 17);
     NSString *js = [NSString stringWithFormat:
         @"(function(){var r=document&&document.documentElement;if(!r||!r.style)return;"
@@ -3858,6 +3973,8 @@ static void kuku_ios_sync_safe_area_css_vars_on_main(UIView *webView) {
     kuku_ios_eval_js_on_main(js);
 }
 
+extern void kuku_ios_record_webview_diag(const char *tag, const char *msg);
+
 static void kuku_ios_schedule_webcontent_recovery_on_main(id terminatedWebView) {
     if (!terminatedWebView || ![terminatedWebView isKindOfClass:[UIView class]]) {
         return;
@@ -3865,15 +3982,43 @@ static void kuku_ios_schedule_webcontent_recovery_on_main(id terminatedWebView) 
     uint64_t nowMs = kuku_rp_monotonic_ms();
     static uint64_t sLastTermMs = 0ULL;
     static NSUInteger sTermBurst = 0u;
+    static NSUInteger sTotalTerminations = 0u;
     if (sLastTermMs != 0ULL && nowMs >= sLastTermMs && (nowMs - sLastTermMs) < 15000ULL) {
         sTermBurst += 1u;
     } else {
         sTermBurst = 1u;
     }
+    sTotalTerminations += 1u;
     sLastTermMs = nowMs;
     int64_t delayMs = (sTermBurst <= 1u) ? 150 : ((sTermBurst <= 4u) ? 600 : 2000);
-    NSLog(@"[KuKu iOS] WKWebView WebContent process terminated (burst=%lu); scheduling recovery reload in %lldms",
-          (unsigned long)sTermBurst, (long long)delayMs);
+    NSString *urlSummary = @"(unknown)";
+    SEL urlSel = NSSelectorFromString(@"URL");
+    if ([terminatedWebView respondsToSelector:urlSel]) {
+        IMP urlImp = [terminatedWebView methodForSelector:urlSel];
+        if (urlImp) {
+            typedef NSURL *(*kuku_wk_url_imp_t)(id, SEL);
+            NSURL *wvUrl = ((kuku_wk_url_imp_t)(void *)urlImp)(terminatedWebView, urlSel);
+            if (wvUrl && [wvUrl isKindOfClass:[NSURL class]]) {
+                NSString *scheme = wvUrl.scheme ?: @"";
+                NSString *host = wvUrl.host ?: @"";
+                NSString *path = wvUrl.path ?: @"";
+                if (scheme.length > 0 || host.length > 0 || path.length > 0) {
+                    urlSummary = [NSString stringWithFormat:@"%@://%@%@", scheme, host, path];
+                }
+            }
+        }
+    }
+    NSString *osVer = [NSProcessInfo processInfo].operatingSystemVersionString ?: @"unknown";
+    NSString *diagMsg = [NSString stringWithFormat:
+        @"webViewWebContentProcessDidTerminate total=%lu burst=%lu delay_ms=%lld url=%@ os=%@",
+        (unsigned long)sTotalTerminations,
+        (unsigned long)sTermBurst,
+        (long long)delayMs,
+        urlSummary,
+        osVer];
+    kuku_ios_record_webview_diag("ios.webview", diagMsg.UTF8String);
+    NSLog(@"[KuKu iOS] WKWebView WebContent process terminated (total=%lu burst=%lu url=%@); scheduling recovery reload in %lldms",
+          (unsigned long)sTotalTerminations, (unsigned long)sTermBurst, urlSummary, (long long)delayMs);
     __weak UIView *weakWebView = (UIView *)terminatedWebView;
     dispatch_after(
         dispatch_time(DISPATCH_TIME_NOW, delayMs * (int64_t)NSEC_PER_MSEC),
@@ -3990,6 +4135,10 @@ static BOOL kuku_ios_configure_webview_full_bleed_on_main(void) {
     if (!webView) {
         return NO;
     }
+    UIWindow *win = (webView.window != nil) ? webView.window : kuku_ios_find_primary_window_on_main();
+    if (win && win.rootViewController) {
+        kuku_ios_install_vc_swizzle_on_main(win.rootViewController);
+    }
     kuku_ios_install_webview_recovery_delegate_on_main(webView);
     UIScrollView *scrollView = nil;
     SEL svSel = NSSelectorFromString(@"scrollView");
@@ -4031,8 +4180,9 @@ static BOOL kuku_ios_configure_webview_full_bleed_on_main(void) {
             webView.frame = superview.bounds;
         }
     }
+    // Mark layout dirty without forcing synchronous `layoutSubviews` ->
+    // `TaoUIView` -> `app_state::handle_nonuser_event(Resized)` re-entry (BUG-CR-11).
     [webView setNeedsLayout];
-    [webView layoutIfNeeded];
     if (scrollView && (scrollView.contentOffset.y != 0.0 || scrollView.contentOffset.x != 0.0)) {
         [scrollView setContentOffset:CGPointZero animated:NO];
     }

@@ -1107,6 +1107,110 @@ pub async fn poll_oauth_bind_status(
 }
 
 #[cfg(feature = "cloud")]
+fn is_cloud_auth_expired_err(err: &str) -> bool {
+    err.contains("401")
+        || err.contains("Unauthorized")
+        || err.contains("invalid or expired user token")
+        || err.contains("token expired")
+}
+
+#[cfg(feature = "cloud")]
+pub async fn send_account_email_change_code(
+    state: &RemoteAppState,
+    new_email: String,
+) -> Result<kuku_remote::cloud::AccountEmailChangeCodeResponse, String> {
+    let clean_email = new_email.trim().to_owned();
+    if clean_email.is_empty() || !clean_email.contains('@') {
+        return Err("please enter a valid email address".into());
+    }
+    let (url_opt, token_opt) = snapshot_oauth_cloud_credentials(state);
+    let (Some(url), Some(tok)) = (url_opt, token_opt) else {
+        return Err("not signed in to a KuKu Cloud server".into());
+    };
+    let mut res = CloudClient::new(&url)
+        .send_account_email_change_code(&tok, &clean_email)
+        .await;
+    if let Err(ref err) = res
+        && is_cloud_auth_expired_err(err)
+        && let Ok(refreshed) = refresh_cloud_session(state).await
+        && let Some(new_tok) = refreshed
+            .access_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    {
+        res = CloudClient::new(&url)
+            .send_account_email_change_code(new_tok, &clean_email)
+            .await;
+    }
+    res
+}
+
+#[cfg(feature = "cloud")]
+pub async fn change_account_email(
+    state: &RemoteAppState,
+    new_email: String,
+    code: Option<String>,
+    current_password: Option<String>,
+    set_password: Option<String>,
+    totp_code: Option<String>,
+) -> Result<kuku_remote::cloud::AccountEmailChangeResponse, String> {
+    let clean_email = new_email.trim().to_owned();
+    if clean_email.is_empty() || !clean_email.contains('@') {
+        return Err("please enter a valid email address".into());
+    }
+    let (url_opt, token_opt) = snapshot_oauth_cloud_credentials(state);
+    let (Some(url), Some(mut active_tok)) = (url_opt, token_opt) else {
+        return Err("not signed in to a KuKu Cloud server".into());
+    };
+    let mut res = CloudClient::new(&url)
+        .change_account_email(
+            &active_tok,
+            &clean_email,
+            code.as_deref(),
+            current_password.as_deref(),
+            set_password.as_deref(),
+            totp_code.as_deref(),
+        )
+        .await;
+    if let Err(ref err) = res
+        && is_cloud_auth_expired_err(err)
+        && let Ok(refreshed) = refresh_cloud_session(state).await
+        && let Some(new_tok) = refreshed
+            .access_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    {
+        active_tok = new_tok.to_owned();
+        res = CloudClient::new(&url)
+            .change_account_email(
+                &active_tok,
+                &clean_email,
+                code.as_deref(),
+                current_password.as_deref(),
+                set_password.as_deref(),
+                totp_code.as_deref(),
+            )
+            .await;
+    }
+    let out = res?;
+    let next_email = if !out.email.trim().is_empty() {
+        out.email.trim().to_owned()
+    } else {
+        clean_email
+    };
+    let mut updated = state.account.read().map(|g| g.clone()).unwrap_or_default();
+    updated.email = Some(next_email);
+    if let Ok(mut g) = state.account.write() {
+        *g = updated.clone();
+    }
+    persist_account_respecting_trust_mode(&state.data_dir, &updated);
+    // Best-effort policy refresh so the server re-issues a validly signed `DeviceMeshLease`
+    // containing the new email without ever tampering with `lease.email` locally.
+    let _ = refresh_cloud_policy_inner(state).await;
+    Ok(out)
+}
+
+#[cfg(feature = "cloud")]
 pub async fn unbind_oauth_provider(
     provider_code: String,
     state: &RemoteAppState,
@@ -1512,6 +1616,9 @@ async fn refresh_cloud_policy_inner(
     let mut updated = state.account.read().map(|g| g.clone()).unwrap_or_default();
     updated.policy = refreshed.policy.clone();
     updated.lease = Some(refreshed.lease.clone());
+    if !refreshed.lease.email.trim().is_empty() {
+        updated.email = Some(refreshed.lease.email.trim().to_owned());
+    }
     if !refreshed.display_name.trim().is_empty() {
         updated.display_name = Some(refreshed.display_name.clone());
     }
@@ -1999,6 +2106,7 @@ pub fn upsert_bookmark(
         g.clone()
     };
     crate::piv_auth::record_bookmark_timestamp(state, &hid, now_ms);
+    reset_saved_endpoint_probe_backoff_for_host(&hid);
     crate::persist_bookmarks_in_state(state)?;
     Ok(list)
 }
@@ -2045,6 +2153,7 @@ pub fn record_connected_host_bookmark_with_candidates(
     if clean_hid.is_empty() {
         return list_bookmarks(state);
     }
+    reset_saved_endpoint_probe_backoff_for_host(clean_hid);
     let clean_addr = addr.trim().to_owned();
     let clean_name = host_name.trim().to_owned();
     let incoming_pin = security_pin
@@ -2155,6 +2264,7 @@ pub fn update_saved_host_endpoints_inner(
     if clean_hid.is_empty() {
         return Err("host_id is required".to_owned());
     }
+    reset_saved_endpoint_probe_backoff_for_host(clean_hid);
     let add_norm = match add_addr.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
             let norm = kuku_remote::vault::normalize_direct_endpoint_candidate(raw)
@@ -2371,6 +2481,32 @@ fn normalize_tcp_probe_addr(raw: &str, default_port: u16) -> Option<(String, u16
     None
 }
 
+static SAVED_ENDPOINT_PROBE_BACKOFF: std::sync::OnceLock<
+    std::sync::Mutex<kuku_remote::ws::SavedEndpointProbeBackoffTracker>,
+> = std::sync::OnceLock::new();
+
+fn saved_endpoint_probe_backoff()
+-> &'static std::sync::Mutex<kuku_remote::ws::SavedEndpointProbeBackoffTracker> {
+    SAVED_ENDPOINT_PROBE_BACKOFF.get_or_init(|| {
+        std::sync::Mutex::new(kuku_remote::ws::SavedEndpointProbeBackoffTracker::new())
+    })
+}
+
+/// Clears background TCP liveness probe failure backoff for `host_id` (e.g. after a manual
+/// connect or bookmark update).
+pub fn reset_saved_endpoint_probe_backoff_for_host(host_id: &str) {
+    if let Ok(mut guard) = saved_endpoint_probe_backoff().lock() {
+        guard.clear_host(host_id);
+    }
+}
+
+/// Clears all background TCP liveness probe failure backoff entries.
+pub fn reset_all_saved_endpoint_probe_backoff() {
+    if let Ok(mut guard) = saved_endpoint_probe_backoff().lock() {
+        guard.clear_all();
+    }
+}
+
 /// Concurrently probes user-configured bookmark endpoints over OS-routed TCP (no physical-NIC
 /// TUN bypass) so hosts reachable across enterprise VPNs like Sangfor ATrust / EasyConnect
 /// (where UDP 17583/17584 discovery probes are blocked) automatically appear online (#65).
@@ -2381,6 +2517,8 @@ pub async fn probe_saved_custom_endpoints_tcp(
 ) -> Vec<kuku_remote::DiscoveredPeer> {
     const MAX_CUSTOM_TCP_PROBES: usize = 36;
     let allow_overlay = !state.is_lan_only_mode() || state.is_lan_allow_overlay_mesh();
+    let net_epoch = kuku_remote::p2p::env::NetworkEnvManager::global().current_epoch();
+    let probe_now = std::time::Instant::now();
     let mut candidates: Vec<(String, String, bool, String, u16)> = Vec::new();
     let mut seen_pairs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     if let Ok(bms) = state.bookmarks.read() {
@@ -2407,6 +2545,13 @@ pub async fn probe_saved_custom_endpoints_tcp(
                     normalize_tcp_probe_addr(raw, kuku_proto::DEFAULT_KRP_PORT)
                     && seen_pairs.insert((hid.to_owned(), addr.clone()))
                 {
+                    let eligible = saved_endpoint_probe_backoff()
+                        .lock()
+                        .map(|mut t| t.should_probe(net_epoch, hid, &addr, probe_now))
+                        .unwrap_or(true);
+                    if !eligible {
+                        return;
+                    }
                     candidates.push((
                         hid.to_owned(),
                         bm.host_name.clone(),
@@ -2475,6 +2620,13 @@ pub async fn probe_saved_custom_endpoints_tcp(
                         .is_ok_and(|sa| kuku_remote::ws::is_fake_tun_ipv4(sa.ip()))
                     && seen_pairs.insert((hid.to_owned(), addr.clone()))
                 {
+                    let eligible = saved_endpoint_probe_backoff()
+                        .lock()
+                        .map(|mut t| t.should_probe(net_epoch, hid, &addr, probe_now))
+                        .unwrap_or(true);
+                    if !eligible {
+                        continue;
+                    }
                     candidates.push((
                         hid.to_owned(),
                         node.display_name.clone(),
@@ -2495,18 +2647,25 @@ pub async fn probe_saved_custom_endpoints_tcp(
     for (host_id, host_name, requires_pin, addr, port) in candidates {
         join_set.spawn(async move {
             let ok =
-                kuku_remote::ws::probe_krp_endpoint_alive(&addr, Some(&host_id), dur).await;
-            if ok {
-                Some((host_id, host_name, requires_pin, addr, port))
-            } else {
-                None
-            }
+                kuku_remote::ws::probe_krp_endpoint_alive_os_default(&addr, Some(&host_id), dur)
+                    .await;
+            (ok, host_id, host_name, requires_pin, addr, port)
         });
     }
     let mut by_host: std::collections::HashMap<String, kuku_remote::DiscoveredPeer> =
         std::collections::HashMap::new();
     while let Some(res) = join_set.join_next().await {
-        if let Ok(Some((host_id, host_name, requires_pin, addr, port))) = res {
+        if let Ok((ok, host_id, host_name, requires_pin, addr, port)) = res {
+            if let Ok(mut guard) = saved_endpoint_probe_backoff().lock() {
+                if ok {
+                    guard.record_success(net_epoch, &host_id, &addr);
+                } else {
+                    guard.record_failure(net_epoch, &host_id, &addr, std::time::Instant::now());
+                }
+            }
+            if !ok {
+                continue;
+            }
             if let Some(existing) = by_host.get_mut(&host_id) {
                 if kuku_remote::is_overlay_peer_desc(&existing.addr)
                     && !kuku_remote::is_overlay_peer_desc(&addr)

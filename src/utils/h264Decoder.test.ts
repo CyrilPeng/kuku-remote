@@ -5,7 +5,9 @@ interface NodeTestApi {
 
 interface NodeAssertStrict {
   equal<T>(actual: T, expected: T, message?: string): void;
+  notEqual<T>(actual: T, expected: T, message?: string): void;
   deepEqual<T>(actual: T, expected: T, message?: string): void;
+  notDeepEqual<T>(actual: T, expected: T, message?: string): void;
   ok(value: unknown, message?: string): asserts value;
 }
 
@@ -18,7 +20,10 @@ const assert: NodeAssertStrict = (
 ).default;
 
 import {
+  BACKGROUND_RAF_STALL_ESCAPE_MS,
+  FOREGROUND_RAF_STALL_ESCAPE_MS,
   HardwareH264StreamDecoder,
+  LEGACY_IOS_DIRECT_TIMER_LATCH_MS,
   LIVE_H264_FLAG_HYBRID_MASK,
   LIVE_H264_PACKET_MAGIC,
   buildAvcCDecoderConfig,
@@ -27,6 +32,7 @@ import {
   minHevcLevelIdcForResolution,
   nextKeyframeRequestBackoffMs,
   resolveAvcCodecLevelIdc,
+  resolveEffectiveMaxInFlightForPlatform,
   parseAv1SequenceHeaderCodec,
   pickAv1CodecForSize,
   pickVp9CodecForSize,
@@ -34,7 +40,11 @@ import {
   resolveMaxPendingJsChunks,
   rewriteH264SpsForZeroLatency,
   rewriteHevcSpsForHybridColor,
+  shouldEscapeWedgedRafDraw,
+  shouldTriggerHardwareDecodeCapExceeded,
+  shouldUseIosLegacyDirectTimer,
 } from "./h264Decoder.ts";
+import { CrispFrameRenderer } from "./crispCanvas.ts";
 
 class BitWriter {
   private readonly bits: number[] = [];
@@ -131,6 +141,7 @@ function buildTestSps(opts: {
   transfer?: number;
   matrix?: number;
   maxNumReorderFrames?: number;
+  nalHrdBitrateMinus1?: number;
 }): Uint8Array {
   const w = new BitWriter();
   w.writeBits(opts.profileIdc, 8);
@@ -181,8 +192,24 @@ function buildTestSps(opts: {
     }
     w.writeBit(0); // chroma_loc_info_present_flag
     w.writeBit(0); // timing_info_present_flag
-    w.writeBit(0); // nal_hrd_parameters_present_flag
-    w.writeBit(0); // vcl_hrd_parameters_present_flag
+    if (opts.nalHrdBitrateMinus1 !== undefined) {
+      w.writeBit(1); // nal_hrd_parameters_present_flag
+      w.writeUe(0); // cpb_cnt_minus1 = 0
+      w.writeBits(4, 4); // bit_rate_scale
+      w.writeBits(4, 4); // cpb_size_scale
+      w.writeUe(opts.nalHrdBitrateMinus1); // bit_rate_value_minus1[0]
+      w.writeUe(1023); // cpb_size_value_minus1[0]
+      w.writeBit(0); // cbr_flag[0]
+      w.writeBits(23, 5); // initial_cpb_removal_delay_length_minus1
+      w.writeBits(23, 5); // cpb_removal_delay_length_minus1
+      w.writeBits(23, 5); // dpb_output_delay_length_minus1
+      w.writeBits(24, 5); // time_offset_length
+      w.writeBit(0); // vcl_hrd_parameters_present_flag
+      w.writeBit(0); // low_delay_hrd_flag
+    } else {
+      w.writeBit(0); // nal_hrd_parameters_present_flag
+      w.writeBit(0); // vcl_hrd_parameters_present_flag
+    }
     w.writeBit(0); // pic_struct_present_flag
     if (opts.maxNumReorderFrames !== undefined) {
       w.writeBit(1); // bitstream_restriction_flag
@@ -1575,6 +1602,834 @@ describe("AVC level floor and keyframe backoff", () => {
         Object.defineProperty(globalThis, "navigator", origDesc);
       } else {
         delete g.navigator;
+      }
+    }
+  });
+
+  it("preserves raw untouched SPS when preserveRawSps=true and escalates mid-session Decoder failure via 60s window (#127)", () => {
+    const rawSps = buildTestSps({
+      profileIdc: 100,
+      levelIdc: 0x2a,
+      vuiPresent: 0,
+    });
+    const pps = new Uint8Array([0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0]);
+    const rawBuilt = buildAvcCDecoderConfig(rawSps, pps, 0, 1920, 1080, true);
+    assert.equal(rawBuilt.codec, "avc1.64002a");
+    const spsLen = (rawBuilt.avcC[6] << 8) | rawBuilt.avcC[7];
+    const embeddedSps = rawBuilt.avcC.subarray(8, 8 + spsLen);
+    assert.deepEqual(Array.from(embeddedSps), Array.from(rawSps));
+
+    const dec = new HardwareH264StreamDecoder(
+      "avc1.64002a",
+      () => {},
+      () => {},
+      () => {},
+      "prefer-hardware"
+    );
+    const internals = dec as unknown as {
+      hasDecodedAnyFrame: boolean;
+      errorCount: number;
+      bypassSpsVuiRewrite: boolean;
+      useAnnexBFallback: boolean;
+      handleH264DecoderError: (w: number, h: number, closeFirst: boolean) => boolean;
+    };
+    internals.hasDecodedAnyFrame = true;
+    internals.bypassSpsVuiRewrite = false;
+    internals.useAnnexBFallback = false;
+
+    // Simulate intermittent mid-session `Decoder failure` where 1 decoded frame resets errorCount=0.
+    internals.errorCount = 0;
+    internals.handleH264DecoderError(1920, 1080, false);
+    assert.equal(internals.bypassSpsVuiRewrite, false);
+
+    internals.errorCount = 0;
+    internals.handleH264DecoderError(1920, 1080, false);
+    assert.equal(internals.bypassSpsVuiRewrite, true);
+    assert.equal(internals.useAnnexBFallback, false);
+
+    internals.errorCount = 0;
+    internals.handleH264DecoderError(1920, 1080, false);
+    internals.errorCount = 0;
+    internals.handleH264DecoderError(1920, 1080, false);
+    assert.equal(internals.useAnnexBFallback, true);
+    dec.dispose();
+  });
+
+  it("keeps optimizeForLatency=false, avcC, prefer-hardware, maxInFlight=2, and steps down >720p on iOS < 17 (fb_7b04c0e6)", () => {
+    const g = globalThis as unknown as {
+      navigator?: { userAgent: string; maxTouchPoints?: number };
+      VideoDecoder?: unknown;
+      EncodedVideoChunk?: unknown;
+    };
+    const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const origVideoDecoder = g.VideoDecoder;
+    const origEncodedChunk = g.EncodedVideoChunk;
+    const configuredCfgs: Array<{
+      codec: string;
+      hardwareAcceleration?: HardwareAcceleration;
+      optimizeForLatency?: boolean;
+      description?: Uint8Array;
+    }> = [];
+    const capExceededEvents: Array<{
+      width: number;
+      height: number;
+      codec: string;
+      streak: number;
+    }> = [];
+    let lastMockDecoder: MockVideoDecoder | null = null;
+    let decoderCloseCount = 0;
+
+    class MockEncodedVideoChunk {
+      public readonly type: string;
+      public readonly timestamp: number;
+      public readonly data: Uint8Array;
+      constructor(init: { type: string; timestamp: number; data: Uint8Array }) {
+        this.type = init.type;
+        this.timestamp = init.timestamp;
+        this.data = new Uint8Array(init.data);
+      }
+    }
+    class MockVideoDecoder {
+      public state: "unconfigured" | "configured" | "closed" = "unconfigured";
+      public decodeQueueSize = 0;
+      constructor() {
+        const trackInstance = (inst: MockVideoDecoder): void => {
+          lastMockDecoder = inst;
+        };
+        trackInstance(this);
+      }
+      public configure(cfg: {
+        codec: string;
+        hardwareAcceleration?: HardwareAcceleration;
+        optimizeForLatency?: boolean;
+        description?: Uint8Array;
+      }): void {
+        this.state = "configured";
+        configuredCfgs.push({
+          codec: cfg.codec,
+          hardwareAcceleration: cfg.hardwareAcceleration,
+          optimizeForLatency: cfg.optimizeForLatency,
+          description: cfg.description ? new Uint8Array(cfg.description) : undefined,
+        });
+      }
+      public decode(): void {}
+      public close(): void {
+        this.state = "closed";
+        decoderCloseCount++;
+      }
+    }
+
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        userAgent:
+          "Mozilla/5.0 (iPhone; CPU iPhone OS 16_4_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+        maxTouchPoints: 5,
+      },
+      configurable: true,
+    });
+    g.VideoDecoder = MockVideoDecoder;
+    g.EncodedVideoChunk = MockEncodedVideoChunk;
+
+    try {
+      const sps = buildTestSps({ profileIdc: 100, levelIdc: 0x2a, vuiPresent: 0 });
+      const pps = new Uint8Array([0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0]);
+      const idr = new Uint8Array([0x65, 0x88, 0x84, 0x21]);
+      const makeH264KeyPkt = (seq: number): ArrayBuffer => {
+        const nals = [sps, pps, idr];
+        let bodyLen = 0;
+        for (const n of nals) bodyLen += 4 + n.byteLength;
+        const pkt = new ArrayBuffer(20 + bodyLen);
+        const dv = new DataView(pkt);
+        const bytes = new Uint8Array(pkt);
+        dv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
+        dv.setUint32(4, 1920, true);
+        dv.setUint32(8, 1080, true);
+        dv.setUint32(12, seq, true);
+        dv.setUint32(16, 1, true);
+        let off = 20;
+        for (const n of nals) {
+          bytes.set([0, 0, 0, 1], off);
+          off += 4;
+          bytes.set(n, off);
+          off += n.byteLength;
+        }
+        return pkt;
+      };
+
+      // In-flight depth is strictly capped to 2 on iOS < 17 (never primes to 6)
+      assert.equal(resolveEffectiveMaxInFlightForPlatform(4, "prefer-hardware", 0, true), 2);
+      assert.equal(resolveEffectiveMaxInFlightForPlatform(4, "prefer-hardware", 10, true), 2);
+      // Non-legacy platforms retain priming to 6 and steady-state baseHwMax
+      assert.equal(resolveEffectiveMaxInFlightForPlatform(4, "prefer-hardware", 0, false), 6);
+      assert.equal(resolveEffectiveMaxInFlightForPlatform(4, "prefer-hardware", 10, false), 4);
+
+      // Constructor MUST coerce persisted `prefer-software` to `prefer-hardware` on iOS < 17
+      const dec = new HardwareH264StreamDecoder(
+        "avc1.64002a",
+        () => {},
+        () => {},
+        () => {},
+        "prefer-software",
+        null,
+        undefined,
+        {
+          decoderMode: "software",
+          onHardwareDecodeCapExceeded: (info) => capExceededEvents.push(info),
+        }
+      );
+      const internals = dec as unknown as {
+        legacyIosWebKit: boolean;
+        bypassSpsVuiRewrite: boolean;
+        useAnnexBFallback: boolean;
+        hardwareAcceleration: HardwareAcceleration;
+        initialHardwareAcceleration: HardwareAcceleration;
+        recentH264ErrorTimestamps: number[];
+        hasDecodedAnyFrame: boolean;
+        errorCount: number;
+        configuredW: number;
+        configuredH: number;
+        configuredCodecKind: string;
+        chunksSinceLastOutput: number;
+        consecutiveSilentStalls: number;
+        lastHwCapExceededKey: string;
+        lastHwCapExceededAt: number;
+        handleH264DecoderError: (w: number, h: number, closeFirst: boolean) => boolean;
+        handleSilentStall: (reason: string) => boolean;
+      };
+
+      assert.equal(internals.legacyIosWebKit, true);
+      assert.equal(internals.bypassSpsVuiRewrite, true);
+      assert.equal(internals.useAnnexBFallback, false);
+      assert.equal(internals.hardwareAcceleration, "prefer-hardware");
+      assert.equal(internals.initialHardwareAcceleration, "prefer-hardware");
+
+      // Initial configure on iOS < 17 uses `optimizeForLatency: false` + `avcC` + `prefer-hardware`
+      assert.equal(dec.decodePacket(makeH264KeyPkt(1)), true);
+      assert.equal(configuredCfgs.length, 1);
+      assert.equal(configuredCfgs[0].optimizeForLatency, false);
+      assert.ok(configuredCfgs[0].description);
+      assert.equal(configuredCfgs[0].hardwareAcceleration, "prefer-hardware");
+
+      // Keyframe arriving when decodeQueueSize >= 2 MUST reset the decoder on iOS < 17
+      const activeMock = lastMockDecoder as MockVideoDecoder | null;
+      assert.ok(activeMock);
+      activeMock.decodeQueueSize = 2;
+      const closesBeforeKeyframe = decoderCloseCount;
+      assert.equal(dec.decodePacket(makeH264KeyPkt(2)), true);
+      assert.ok(decoderCloseCount > closesBeforeKeyframe);
+      assert.equal(configuredCfgs.length, 2);
+      assert.equal(configuredCfgs[1].optimizeForLatency, false);
+      assert.equal(configuredCfgs[1].hardwareAcceleration, "prefer-hardware");
+
+      // 1st error keeps avcC + prefer-hardware; 2nd error in 60s STILL keeps `prefer-hardware`
+      // (NEVER toggles to `no-preference`, `prefer-software`, or Annex-B) AND triggers host downscale > 720p!
+      internals.hasDecodedAnyFrame = true;
+      internals.errorCount = 0;
+      internals.handleH264DecoderError(1920, 1080, true);
+      assert.equal(internals.useAnnexBFallback, false);
+      assert.equal(internals.hardwareAcceleration, "prefer-hardware");
+      assert.equal(internals.recentH264ErrorTimestamps.length, 1);
+      assert.equal(capExceededEvents.length, 0);
+
+      internals.errorCount = 0;
+      internals.handleH264DecoderError(1920, 1080, true);
+      assert.equal(internals.useAnnexBFallback, false);
+      assert.equal(internals.bypassSpsVuiRewrite, true);
+      assert.equal(internals.hardwareAcceleration, "prefer-hardware");
+      assert.equal(internals.recentH264ErrorTimestamps.length, 2);
+      assert.equal(capExceededEvents.length, 1);
+      assert.equal(capExceededEvents[0].width, 1920);
+      assert.equal(capExceededEvents[0].height, 1080);
+
+      // Next keyframe STILL configures ISO-BMFF avcC with `optimizeForLatency: false` + `prefer-hardware`
+      assert.equal(dec.decodePacket(makeH264KeyPkt(3)), true);
+      assert.equal(configuredCfgs.length, 3);
+      assert.ok(configuredCfgs[2].description);
+      assert.equal(configuredCfgs[2].optimizeForLatency, false);
+      assert.equal(configuredCfgs[2].hardwareAcceleration, "prefer-hardware");
+
+      // 3rd error STILL stays prefer-hardware (never no-preference, never prefer-software, never Annex-B)
+      internals.errorCount = 0;
+      internals.handleH264DecoderError(1920, 1080, true);
+      assert.equal(internals.useAnnexBFallback, false);
+      assert.equal(internals.hardwareAcceleration, "prefer-hardware");
+
+      // 4 consecutive boot errors (before any frame decoded) still NEVER flip to Annex-B on iOS < 17
+      internals.hasDecodedAnyFrame = false;
+      internals.errorCount = 3;
+      internals.handleH264DecoderError(1920, 1080, false);
+      assert.equal(internals.useAnnexBFallback, false);
+      assert.equal(internals.hardwareAcceleration, "prefer-hardware");
+
+      // `setDecoderMode("software", ...)` coerces to `prefer-hardware` on iOS < 17
+      dec.setDecoderMode("software", "prefer-hardware");
+      assert.equal(internals.hardwareAcceleration, "prefer-hardware");
+      assert.equal(internals.useAnnexBFallback, false);
+      assert.equal(internals.bypassSpsVuiRewrite, true);
+      dec.setDecoderMode("software", "prefer-software");
+      assert.equal(internals.hardwareAcceleration, "prefer-hardware");
+
+      // Silent stall streak >= 1 at > 720p triggers `onHardwareDecodeCapExceeded` immediately on iOS < 17
+      internals.hasDecodedAnyFrame = true;
+      internals.configuredW = 1920;
+      internals.configuredH = 1080;
+      internals.configuredCodecKind = "h264";
+      internals.chunksSinceLastOutput = 4;
+      internals.consecutiveSilentStalls = 0;
+      internals.lastHwCapExceededKey = "";
+      internals.lastHwCapExceededAt = 0;
+      internals.handleSilentStall("output_watchdog");
+      assert.equal(internals.hardwareAcceleration, "prefer-hardware");
+      assert.equal(internals.useAnnexBFallback, false);
+      assert.equal(capExceededEvents.length, 2);
+      assert.equal(capExceededEvents[1].height, 1080);
+
+      // Should NOT trigger downscale at <= 720p
+      const at720 = shouldTriggerHardwareDecodeCapExceeded({
+        action: "reopen_same",
+        streak: 1,
+        width: 1280,
+        height: 720,
+        allowSoftwareFallback: false,
+        isAndroid: false,
+        hardwareAcceleration: "prefer-hardware",
+        lastKey: "",
+        lastEmittedAtMs: 0,
+        nowMs: 10_000,
+        legacyIosWebKit: true,
+      });
+      assert.equal(at720.trigger, false);
+      dec.dispose();
+    } finally {
+      if (origNavDesc) {
+        Object.defineProperty(globalThis, "navigator", origNavDesc);
+      } else {
+        delete g.navigator;
+      }
+      g.VideoDecoder = origVideoDecoder;
+      g.EncodedVideoChunk = origEncodedChunk;
+    }
+  });
+
+  it("ignores dynamic HRD bitrate SPS changes during bypassSpsVuiRewrite while keeping raw SPS in avcC (#127)", () => {
+    const g = globalThis as unknown as {
+      navigator?: { userAgent: string; maxTouchPoints?: number };
+      VideoDecoder?: unknown;
+      EncodedVideoChunk?: unknown;
+    };
+    const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const origVideoDecoder = g.VideoDecoder;
+    const origEncodedChunk = g.EncodedVideoChunk;
+    const configuredDescs: Uint8Array[] = [];
+
+    class MockEncodedVideoChunk {
+      public readonly type: string;
+      public readonly timestamp: number;
+      public readonly data: Uint8Array;
+      constructor(init: { type: string; timestamp: number; data: Uint8Array }) {
+        this.type = init.type;
+        this.timestamp = init.timestamp;
+        this.data = new Uint8Array(init.data);
+      }
+    }
+    class MockVideoDecoder {
+      public state: "unconfigured" | "configured" | "closed" = "unconfigured";
+      public decodeQueueSize = 0;
+      public configure(cfg: { description?: Uint8Array }): void {
+        this.state = "configured";
+        if (cfg.description) configuredDescs.push(new Uint8Array(cfg.description));
+      }
+      public decode(): void {}
+      public close(): void {
+        this.state = "closed";
+      }
+    }
+
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        userAgent:
+          "Mozilla/5.0 (iPhone; CPU iPhone OS 16_4_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+        maxTouchPoints: 5,
+      },
+      configurable: true,
+    });
+    g.VideoDecoder = MockVideoDecoder;
+    g.EncodedVideoChunk = MockEncodedVideoChunk;
+
+    try {
+      const spsBitrateA = buildTestSps({
+        profileIdc: 100,
+        levelIdc: 0x2a,
+        vuiPresent: 1,
+        nalHrdBitrateMinus1: 6000,
+      });
+      const spsBitrateB = buildTestSps({
+        profileIdc: 100,
+        levelIdc: 0x2a,
+        vuiPresent: 1,
+        nalHrdBitrateMinus1: 12000,
+      });
+      const sps720p = buildTestSps({
+        profileIdc: 100,
+        levelIdc: 0x2a,
+        widthMbsMinus1: 79,
+        heightMapUnitsMinus1: 44,
+        vuiPresent: 1,
+        nalHrdBitrateMinus1: 6000,
+      });
+      assert.notDeepEqual(Array.from(spsBitrateA), Array.from(spsBitrateB));
+
+      const pps = new Uint8Array([0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0]);
+      const idr = new Uint8Array([0x65, 0x88, 0x84, 0x21]);
+      const makeKeyPkt = (seq: number, w: number, h: number, sps: Uint8Array): ArrayBuffer => {
+        const nals = [sps, pps, idr];
+        let bodyLen = 0;
+        for (const n of nals) bodyLen += 4 + n.byteLength;
+        const pkt = new ArrayBuffer(20 + bodyLen);
+        const dv = new DataView(pkt);
+        const bytes = new Uint8Array(pkt);
+        dv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
+        dv.setUint32(4, w, true);
+        dv.setUint32(8, h, true);
+        dv.setUint32(12, seq, true);
+        dv.setUint32(16, 1, true);
+        let off = 20;
+        for (const n of nals) {
+          bytes.set([0, 0, 0, 1], off);
+          off += 4;
+          bytes.set(n, off);
+          off += n.byteLength;
+        }
+        return pkt;
+      };
+
+      const dec = new HardwareH264StreamDecoder(
+        "avc1.64002a",
+        () => {},
+        () => {},
+        () => {},
+        "prefer-hardware"
+      );
+
+      // First IDR configures once and embeds exact untouched raw spsBitrateA in avcC
+      assert.equal(dec.decodePacket(makeKeyPkt(1, 1920, 1080, spsBitrateA)), true);
+      assert.equal(configuredDescs.length, 1);
+      const spsLen1 = (configuredDescs[0][6] << 8) | configuredDescs[0][7];
+      assert.deepEqual(
+        Array.from(configuredDescs[0].subarray(8, 8 + spsLen1)),
+        Array.from(spsBitrateA)
+      );
+
+      // Dynamic QoS HRD bitrate change MUST NOT trigger a mid-stream VideoDecoder close+reconfigure
+      assert.equal(dec.decodePacket(makeKeyPkt(2, 1920, 1080, spsBitrateB)), true);
+      assert.equal(configuredDescs.length, 1);
+
+      // Genuine structural resolution change DOES reconfigure with raw sps720p
+      assert.equal(dec.decodePacket(makeKeyPkt(3, 1280, 720, sps720p)), true);
+      assert.equal(configuredDescs.length, 2);
+      const spsLen2 = (configuredDescs[1][6] << 8) | configuredDescs[1][7];
+      assert.deepEqual(
+        Array.from(configuredDescs[1].subarray(8, 8 + spsLen2)),
+        Array.from(sps720p)
+      );
+      dec.dispose();
+    } finally {
+      if (origNavDesc) {
+        Object.defineProperty(globalThis, "navigator", origNavDesc);
+      } else {
+        delete g.navigator;
+      }
+      g.VideoDecoder = origVideoDecoder;
+      g.EncodedVideoChunk = origEncodedChunk;
+    }
+  });
+
+  it("resets VideoDecoder cleanly when an IDR keyframe arrives while decodeQueueSize >= 6 (#127)", () => {
+    const g = globalThis as unknown as {
+      VideoDecoder?: unknown;
+      EncodedVideoChunk?: unknown;
+    };
+    const origVideoDecoder = g.VideoDecoder;
+    const origEncodedChunk = g.EncodedVideoChunk;
+    const createdDecoders: MockVideoDecoder[] = [];
+
+    class MockEncodedVideoChunk {
+      public readonly type: string;
+      public readonly timestamp: number;
+      public readonly data: Uint8Array;
+      constructor(init: { type: string; timestamp: number; data: Uint8Array }) {
+        this.type = init.type;
+        this.timestamp = init.timestamp;
+        this.data = new Uint8Array(init.data);
+      }
+    }
+    class MockVideoDecoder {
+      public state: "unconfigured" | "configured" | "closed" = "unconfigured";
+      public decodeQueueSize = 0;
+      public decodedTypes: string[] = [];
+      public closed = false;
+      constructor() {
+        createdDecoders.push(this);
+      }
+      public configure(): void {
+        this.state = "configured";
+      }
+      public decode(chunk: MockEncodedVideoChunk): void {
+        this.decodeQueueSize += 1;
+        this.decodedTypes.push(chunk.type);
+      }
+      public close(): void {
+        this.state = "closed";
+        this.closed = true;
+      }
+    }
+
+    g.VideoDecoder = MockVideoDecoder;
+    g.EncodedVideoChunk = MockEncodedVideoChunk;
+
+    try {
+      const sps = buildTestSps({ profileIdc: 100, levelIdc: 0x2a, vuiPresent: 0 });
+      const pps = new Uint8Array([0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0]);
+      const idr = new Uint8Array([0x65, 0x88, 0x84, 0x21]);
+      const makeKeyPkt = (seq: number): ArrayBuffer => {
+        const nals = [sps, pps, idr];
+        let bodyLen = 0;
+        for (const n of nals) bodyLen += 4 + n.byteLength;
+        const pkt = new ArrayBuffer(20 + bodyLen);
+        const dv = new DataView(pkt);
+        const bytes = new Uint8Array(pkt);
+        dv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
+        dv.setUint32(4, 1920, true);
+        dv.setUint32(8, 1080, true);
+        dv.setUint32(12, seq, true);
+        dv.setUint32(16, 1, true);
+        let off = 20;
+        for (const n of nals) {
+          bytes.set([0, 0, 0, 1], off);
+          off += 4;
+          bytes.set(n, off);
+          off += n.byteLength;
+        }
+        return pkt;
+      };
+
+      const dec = new HardwareH264StreamDecoder(
+        "avc1.64002a",
+        () => {},
+        () => {},
+        () => {}
+      );
+
+      // Feed 6 IDRs without output -> queue reaches 6 on decoder #1
+      for (let i = 1; i <= 6; i++) {
+        assert.equal(dec.decodePacket(makeKeyPkt(i)), true);
+      }
+      assert.equal(createdDecoders.length, 1);
+      assert.equal(createdDecoders[0].decodeQueueSize, 6);
+      assert.equal(createdDecoders[0].closed, false);
+
+      // 7th IDR arrives when decodeQueueSize == 6 >= max(effectiveMaxInFlight, 6):
+      // MUST close old decoder and decode on a fresh qSize===0 decoder instead of stacking to 7..21!
+      assert.equal(dec.decodePacket(makeKeyPkt(7)), true);
+      assert.equal(createdDecoders.length, 2);
+      assert.equal(createdDecoders[0].closed, true);
+      assert.equal(createdDecoders[1].decodeQueueSize, 1);
+      assert.deepEqual(createdDecoders[1].decodedTypes, ["key"]);
+      dec.dispose();
+    } finally {
+      g.VideoDecoder = origVideoDecoder;
+      g.EncodedVideoChunk = origEncodedChunk;
+    }
+  });
+
+  it("enforces strict H.264 IDR (NAL 5) check so non-IDR slices mislabeled headerKey=1 never feed as type=key (#127)", () => {
+    const g = globalThis as unknown as {
+      VideoDecoder?: unknown;
+      EncodedVideoChunk?: unknown;
+    };
+    const origVideoDecoder = g.VideoDecoder;
+    const origEncodedChunk = g.EncodedVideoChunk;
+    const fedChunks: Array<{ type: string }> = [];
+
+    class MockEncodedVideoChunk {
+      public readonly type: string;
+      public readonly timestamp: number;
+      public readonly data: Uint8Array;
+      constructor(init: { type: string; timestamp: number; data: Uint8Array }) {
+        this.type = init.type;
+        this.timestamp = init.timestamp;
+        this.data = new Uint8Array(init.data);
+      }
+    }
+    class MockVideoDecoder {
+      public state: "unconfigured" | "configured" | "closed" = "unconfigured";
+      public decodeQueueSize = 0;
+      public configure(): void {
+        this.state = "configured";
+      }
+      public decode(chunk: MockEncodedVideoChunk): void {
+        fedChunks.push({ type: chunk.type });
+      }
+      public close(): void {
+        this.state = "closed";
+      }
+    }
+
+    g.VideoDecoder = MockVideoDecoder;
+    g.EncodedVideoChunk = MockEncodedVideoChunk;
+
+    try {
+      const sps = buildTestSps({ profileIdc: 100, levelIdc: 0x2a, vuiPresent: 0 });
+      const pps = new Uint8Array([0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0]);
+      const idr = new Uint8Array([0x65, 0x88, 0x84, 0x21]);
+      const nonIdrSlice = new Uint8Array([0x41, 0x9a, 0x22, 0x11]);
+      const makePkt = (seq: number, headerKey: boolean, nals: Uint8Array[]): ArrayBuffer => {
+        let bodyLen = 0;
+        for (const n of nals) bodyLen += 4 + n.byteLength;
+        const pkt = new ArrayBuffer(20 + bodyLen);
+        const dv = new DataView(pkt);
+        const bytes = new Uint8Array(pkt);
+        dv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
+        dv.setUint32(4, 1920, true);
+        dv.setUint32(8, 1080, true);
+        dv.setUint32(12, seq, true);
+        dv.setUint32(16, headerKey ? 1 : 0, true);
+        let off = 20;
+        for (const n of nals) {
+          bytes.set([0, 0, 0, 1], off);
+          off += 4;
+          bytes.set(n, off);
+          off += n.byteLength;
+        }
+        return pkt;
+      };
+
+      let keyframeRequests = 0;
+      const dec = new HardwareH264StreamDecoder(
+        "avc1.64002a",
+        () => {},
+        () => {
+          keyframeRequests += 1;
+        },
+        () => {}
+      );
+
+      // Mislabeled headerKey=1 packet with SPS+PPS+NAL 1 (no NAL 5) while waitingForKey:
+      // MUST NOT decode as type="key", MUST request a genuine IDR!
+      assert.equal(dec.decodePacket(makePkt(1, true, [sps, pps, nonIdrSlice])), true);
+      assert.equal(fedChunks.length, 0);
+      assert.equal(keyframeRequests, 1);
+
+      // Genuine IDR (NAL 5) primes the decoder with type="key"
+      assert.equal(dec.decodePacket(makePkt(2, true, [sps, pps, idr])), true);
+      assert.equal(fedChunks.length, 1);
+      assert.equal(fedChunks[0].type, "key");
+
+      // Continuous seq=3 with headerKey=1 but only NAL 1 MUST be downgraded to type="delta"
+      assert.equal(dec.decodePacket(makePkt(3, true, [nonIdrSlice])), true);
+      assert.equal(fedChunks.length, 2);
+      assert.equal(fedChunks[1].type, "delta");
+      dec.dispose();
+    } finally {
+      g.VideoDecoder = origVideoDecoder;
+      g.EncodedVideoChunk = origEncodedChunk;
+    }
+  });
+
+  it("escapes wedged foreground and background rAF draws once stall thresholds elapse (fb_7b04c0e6)", () => {
+    assert.equal(
+      shouldEscapeWedgedRafDraw({
+        drawScheduled: false,
+        drawScheduledAt: 1000,
+        nowMs: 2000,
+        isBackground: false,
+      }),
+      "none"
+    );
+    assert.equal(
+      shouldEscapeWedgedRafDraw({
+        drawScheduled: true,
+        drawScheduledAt: 0,
+        nowMs: 2000,
+        isBackground: false,
+      }),
+      "none"
+    );
+    // Foreground: wait until >= 50ms before forcing synchronous drawLatest
+    assert.equal(
+      shouldEscapeWedgedRafDraw({
+        drawScheduled: true,
+        drawScheduledAt: 1000,
+        nowMs: 1000 + FOREGROUND_RAF_STALL_ESCAPE_MS - 1,
+        isBackground: false,
+      }),
+      "none"
+    );
+    assert.equal(
+      shouldEscapeWedgedRafDraw({
+        drawScheduled: true,
+        drawScheduledAt: 1000,
+        nowMs: 1000 + FOREGROUND_RAF_STALL_ESCAPE_MS,
+        isBackground: false,
+      }),
+      "foreground"
+    );
+    // Background: wait until >= 90ms before forcing synchronous drawLatest
+    assert.equal(
+      shouldEscapeWedgedRafDraw({
+        drawScheduled: true,
+        drawScheduledAt: 1000,
+        nowMs: 1000 + BACKGROUND_RAF_STALL_ESCAPE_MS - 1,
+        isBackground: true,
+      }),
+      "none"
+    );
+    assert.equal(
+      shouldEscapeWedgedRafDraw({
+        drawScheduled: true,
+        drawScheduledAt: 1000,
+        nowMs: 1000 + BACKGROUND_RAF_STALL_ESCAPE_MS,
+        isBackground: true,
+      }),
+      "background"
+    );
+  });
+
+  it("latches iosLegacyDirectTimerMode only on iOS < 17 while within the latch window (fb_7b04c0e6)", () => {
+    const start = 5000;
+    const until = start + LEGACY_IOS_DIRECT_TIMER_LATCH_MS;
+    assert.equal(shouldUseIosLegacyDirectTimer(true, 0, start), false);
+    assert.equal(shouldUseIosLegacyDirectTimer(true, until, start + 100), true);
+    assert.equal(shouldUseIosLegacyDirectTimer(true, until, until - 1), true);
+    assert.equal(shouldUseIosLegacyDirectTimer(true, until, until), false);
+    // Non-legacy platforms NEVER enter direct timer mode even if until > now
+    assert.equal(shouldUseIosLegacyDirectTimer(false, until, start + 100), false);
+  });
+
+  it("defers VideoFrame.close() by 1 frame and removes transform churn only on iOS < 17 (fb_7b04c0e6)", () => {
+    const g = globalThis as unknown as {
+      navigator?: { userAgent: string; maxTouchPoints?: number; platform?: string };
+      window?: unknown;
+    };
+    const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const origWinDesc = Object.getOwnPropertyDescriptor(globalThis, "window");
+
+    const createMockCanvas = () => {
+      const styleState = { transform: "" };
+      let transformWrites = 0;
+      const style = new Proxy(styleState, {
+        set(target, prop, value) {
+          if (prop === "transform") transformWrites++;
+          (target as Record<PropertyKey, unknown>)[prop] = value;
+          return true;
+        },
+      });
+      const mockCtx2d = {
+        imageSmoothingEnabled: true,
+        imageSmoothingQuality: "high",
+        drawImage: () => {},
+        clearRect: () => {},
+      };
+      const canvas = {
+        width: 0,
+        height: 0,
+        dataset: {} as Record<string, string>,
+        style,
+        getBoundingClientRect: () => ({ width: 390, height: 844 }),
+        getContext: (kind: string) => (kind === "2d" ? mockCtx2d : null),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      };
+      return {
+        canvas: canvas as unknown as HTMLCanvasElement,
+        getTransformWrites: () => transformWrites,
+        getTransform: () => styleState.transform,
+      };
+    };
+
+    const makeMockFrame = (w: number, h: number) => {
+      let closed = 0;
+      return {
+        frame: {
+          displayWidth: w,
+          displayHeight: h,
+          codedWidth: w,
+          codedHeight: h,
+          close: () => {
+            closed++;
+          },
+        } as unknown as VideoFrame,
+        closedCount: () => closed,
+      };
+    };
+
+    try {
+      Object.defineProperty(globalThis, "window", {
+        value: {
+          devicePixelRatio: 3,
+          cancelAnimationFrame: () => {},
+          clearTimeout: () => {},
+        },
+        configurable: true,
+      });
+
+      // 1. iOS 16.4 (legacy): defers close by 1 frame, keeps one-time GPU layer transform with zero per-frame churn,
+      // and caps backing buffer to 1920x1080 (and 1280x720 for <=720p).
+      Object.defineProperty(globalThis, "navigator", {
+        value: {
+          userAgent:
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 16_4_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+          maxTouchPoints: 5,
+          platform: "iPhone",
+        },
+        configurable: true,
+      });
+      const legacyMock = createMockCanvas();
+      const legacyRenderer = new CrispFrameRenderer(legacyMock.canvas, true);
+      assert.equal(legacyMock.getTransform(), "translate3d(0,0,0)");
+      assert.equal(legacyMock.getTransformWrites(), 1);
+
+      const f1 = makeMockFrame(1920, 1080);
+      const f2 = makeMockFrame(1280, 720);
+      legacyRenderer.presentAndRetainVideoFrame(f1.frame, true, 1920, 1080, 1);
+      assert.equal(f1.closedCount(), 0);
+      assert.equal(legacyMock.getTransformWrites(), 1); // no per-frame transform churn!
+
+      legacyRenderer.presentAndRetainVideoFrame(f2.frame, true, 1280, 720, 2);
+      assert.equal(f1.closedCount(), 1);
+      assert.equal(f2.closedCount(), 0);
+      assert.equal(legacyMock.getTransformWrites(), 1);
+
+      legacyRenderer.clear();
+      assert.equal(f2.closedCount(), 1);
+      legacyRenderer.dispose();
+
+      // 2. iOS 17+ (non-legacy): closes VideoFrame synchronously in finally.
+      Object.defineProperty(globalThis, "navigator", {
+        value: {
+          userAgent:
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+          maxTouchPoints: 5,
+          platform: "iPhone",
+        },
+        configurable: true,
+      });
+      const modernMock = createMockCanvas();
+      const modernRenderer = new CrispFrameRenderer(modernMock.canvas, true);
+      const f3 = makeMockFrame(1920, 1080);
+      modernRenderer.presentAndRetainVideoFrame(f3.frame, true, 1920, 1080, 1);
+      assert.equal(f3.closedCount(), 1);
+      modernRenderer.dispose();
+    } finally {
+      if (origNavDesc) {
+        Object.defineProperty(globalThis, "navigator", origNavDesc);
+      } else {
+        delete g.navigator;
+      }
+      if (origWinDesc) {
+        Object.defineProperty(globalThis, "window", origWinDesc);
+      } else {
+        delete g.window;
       }
     }
   });

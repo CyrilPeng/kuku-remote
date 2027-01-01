@@ -19,6 +19,7 @@ pub mod autostart;
 pub mod cloud_account;
 pub mod desktop_host;
 pub mod frame_ws;
+pub mod gamepad_host;
 pub mod keep_awake;
 pub use keep_awake::KeepAwakeStatus;
 #[cfg(any(target_os = "linux", test))]
@@ -58,6 +59,21 @@ pub(crate) static TEST_CLOUD_LEASE_LOCK: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
 static CLIPBOARD_FILE_SYNC_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static IOS_WEBCONTENT_CRASH_COUNT: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// Returns the cumulative number of iOS `WKWebView` `webViewWebContentProcessDidTerminate`
+/// recoveries observed in this process (`0` on non-iOS platforms).
+pub fn ios_webcontent_crash_count() -> u32 {
+    IOS_WEBCONTENT_CRASH_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+fn note_ios_webview_diag_message(msg: &str) {
+    if msg.contains("webViewWebContentProcessDidTerminate") {
+        IOS_WEBCONTENT_CRASH_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// Returns whether explicit clipboard file-URL synchronization is enabled (default `false` so
 /// macOS never triggers Desktop/Documents/Downloads TCC prompts unless the user opts in).
@@ -2163,6 +2179,7 @@ impl RemoteAppState {
         if !ro_portable && !piv_locked_boot {
             let _ = fs::create_dir_all(&data_dir);
         }
+        kuku_remote::win_enc::configure_gpu_encoder_crash_guard_dir(&data_dir);
         if !portable_mode && !piv_locked_boot {
             kuku_remote::init_network_profile_cache(&data_dir);
         }
@@ -3245,6 +3262,32 @@ pub fn run_early_headless_cli_if_needed() -> Option<i32> {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
     kuku_proto::register_native_release_key(env!("KUKU_DERIVED_RELEASE_KEY"));
 
+    // Isolated out-of-process NVENC self-test probe (`BUG-CR-04`). Handled before GUI,
+    // single-instance locks, AppImage re-exec, or OTA cleanup so driver SEH 0xC0000005 crashes
+    // stay strictly isolated to this short-lived child process.
+    {
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(pos) = raw_args.iter().position(|a| a == "--probe-nvenc") {
+            #[cfg(target_os = "windows")]
+            {
+                let luid_raw = raw_args.get(pos + 1).map(String::as_str).unwrap_or("0");
+                let luid_hex = luid_raw
+                    .trim()
+                    .trim_start_matches("0x")
+                    .trim_start_matches("0X");
+                let luid = u64::from_str_radix(luid_hex, 16).unwrap_or(0);
+                return Some(kuku_remote::win_enc::nvenc_d3d11::run_isolated_nvenc_probe_cli(
+                    luid,
+                ));
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = pos;
+                return Some(2);
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     {
         if !std::env::args()
@@ -3285,10 +3328,12 @@ pub fn run_early_headless_cli_if_needed() -> Option<i32> {
     {
         let raw_args: Vec<String> = std::env::args().skip(1).collect();
         if raw_args.iter().any(|a| a == "--windows-service") {
+            kuku_remote::win_enc::configure_gpu_encoder_crash_guard_dir(&resolve_remote_data_dir());
             win_service::run_windows_service_entry();
             return Some(0);
         }
         if let Some(pos) = raw_args.iter().position(|a| a == "--uac-desktop-worker") {
+            kuku_remote::win_enc::configure_gpu_encoder_crash_guard_dir(&resolve_remote_data_dir());
             let desk = raw_args
                 .get(pos + 1)
                 .map(String::as_str)
@@ -3359,6 +3404,7 @@ pub fn run_early_headless_cli_if_needed() -> Option<i32> {
             return Some(code);
         }
         if raw_args.iter().any(|a| a == "--loginwindow-agent") {
+            kuku_remote::win_enc::configure_gpu_encoder_crash_guard_dir(&resolve_remote_data_dir());
             win_service::run_headless_loginwindow_agent();
             return Some(0);
         }
@@ -3780,6 +3826,17 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn ios_webcontent_crash_count_increments_only_on_termination_diag() {
+        let before = ios_webcontent_crash_count();
+        note_ios_webview_diag_message("viewport_sync ok scale=1.0");
+        assert_eq!(ios_webcontent_crash_count(), before);
+        note_ios_webview_diag_message(
+            "webViewWebContentProcessDidTerminate total=1 burst=1 delay_ms=150 url=tauri://localhost/",
+        );
+        assert_eq!(ios_webcontent_crash_count(), before + 1);
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -3797,5 +3854,44 @@ mod android_topology_jni {
             let json_str: String = raw.into();
             let _ = kuku_remote::p2p::android_net::update_android_networks_from_json(&json_str);
         }
+    }
+}
+
+/// Objective-C -> Rust diagnostic bridge for iOS `ios_bridge.m` (e.g., `WKWebView`
+/// `webViewWebContentProcessDidTerminate:` crash telemetry persisted to `kuku-diag.log`).
+///
+/// # Safety
+/// Both `tag` and `msg` must be either null or valid NUL-terminated C strings that remain
+/// readable for the duration of this call.
+#[cfg(target_os = "ios")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kuku_ios_record_webview_diag(
+    tag: *const std::ffi::c_char,
+    msg: *const std::ffi::c_char,
+) {
+    let tag_str = if tag.is_null() {
+        "ios.webview".to_owned()
+    } else {
+        let s = unsafe { std::ffi::CStr::from_ptr(tag) }
+            .to_string_lossy()
+            .trim()
+            .to_owned();
+        if s.is_empty() {
+            "ios.webview".to_owned()
+        } else {
+            s
+        }
+    };
+    let msg_str = if msg.is_null() {
+        String::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(msg) }
+            .to_string_lossy()
+            .trim()
+            .to_owned()
+    };
+    if !msg_str.is_empty() {
+        note_ios_webview_diag_message(&msg_str);
+        kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, &tag_str, &msg_str);
     }
 }
