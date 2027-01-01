@@ -2,21 +2,15 @@
 
 All notable bug fixes, enhancements, and release notes are documented in this file.
 
-## [Unreleased]
+## [v0.1.9.066] - 2027-01-01
 
-### ✨ Features
-- **`transfer`** Manage individual files, folders and batches in a resizable queue below the file panes. Pause, resume or cancel transfers on one device or across devices, retry or remove records, and reveal the original upload or saved download on the controller.
-- **[新增 · `transfer`]** 文件浏览器下方新增可调整高度的全宽队列，可按当前设备或全部设备管理文件、文件夹和分发批次，支持单项和批量暂停、继续、取消，以及重试、删除记录和在控制端定位发送或接收的文件。
+> **Fix resuming terminal-only or headless connected devices from main menu opening remote desktop** · 修复终端保活返回主菜单后再次点击误进远程桌面
 
 ### 🐛 Bug Fixes
-- **`transfer`** Box the transfer control command to stay within the Android IPC stack budget and check both new commands against the 1 KiB limit.
-- **[修复 · `transfer`]** 降低暂停、继续和取消传输时的 Android IPC 栈占用，将任务控制和能力查询命令纳入 1 KiB 上限检查。
-- **`transfer`** Recheck the connection after a paused reconnect and require manual verification if the final upload reply is lost, preventing duplicate uploads and incorrect cancellation reports.
-- **[修复 · `transfer`]** 重连期间暂停后重新检查设备连接。上传提交回执丢失时提示核对远端文件，避免自动重发或误报已取消。
-- **`transfer`** Keep file names and queue actions visible in narrow windows and older WebViews without CSS container queries.
-- **[修复 · `transfer`]** 为旧版 WebView 增加窄窗口布局兼容，避免任务名称被操作栏挤出可视区。
-- **`transfer`** Stop active transfers at chunk boundaries and clean up partial files on cancellation. Keep paused jobs on the same connection and indicate when a peer lacks upload cancellation support.
-- **[修复 · `transfer`]** 修复运行中的任务取消后仍可能继续传输、分发任务取消后仍可能入队的问题。暂停后保留同一连接上的传输进度，取消时清理临时文件，旧版被控端缺少上传取消能力时提示升级。
+- **`ui-mobile,terminal`**: Fix tapping a connected terminal-only or headless Linux server card after returning to the main menu mistakenly opening the remote desktop stage; resume the active terminal/transfer channel consistently across mobile and desktop home views, add localized keepalive labels, and guard handleEnterVmControl against headless targets.
+
+### 📋 中文更新说明
+- **[修复 · `ui-mobile,terminal`]** 修复连接远程终端（含无头 Linux 服务器）后返回主菜单、再次点击已连接设备卡片时误跳进远程桌面「等待首帧」的问题：统一按活跃会话通道（终端/文件/桌面）恢复对应工作区，更新移动端卡片终端/文件保活提示与按钮文案，并在入口层强制拦截无头服务器永不进入桌面画面。
 
 ## [v0.1.9.065] - 2027-01-01
 

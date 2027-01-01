@@ -59,7 +59,9 @@ import {
   resolveHostTransportSummary,
 } from "../utils/lanTransport";
 import {
+  isHeadlessTarget,
   isTerminalOnlyConnected,
+  resolveConnectedHostResumeDest,
   shouldShowDesktopThumbnail,
   type HostSessionScopeMap,
 } from "../utils/hostSessionScope";
@@ -1803,10 +1805,15 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                 if (entry.kind === "connected") {
                   const targets = entry.host.targets;
                   const primaryTarget = targets[0];
-                  const isTerminalOnly = isTerminalOnlyConnected(
+                  const resumeDest = resolveConnectedHostResumeDest(
                     entry.host.host_id,
+                    primaryTarget,
                     hostSessionScopes
                   );
+                  const isTerminalOnly =
+                    resumeDest === "terminal" ||
+                    isTerminalOnlyConnected(entry.host.host_id, hostSessionScopes);
+                  const isTransferOnly = resumeDest === "transfer";
                   const thumb =
                     primaryTarget &&
                     shouldShowDesktopThumbnail(entry.host.host_id, hostSessionScopes)
@@ -1814,6 +1821,14 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                       : undefined;
                   const connRowKey = `conn:${entry.host.host_id}`;
                   const displayHostName = resolveDisplayName(entry.host.host_id, entry.host.host_name);
+                  const resumeConnectedDesktopCard = () => {
+                    if (!primaryTarget) return;
+                    if (resumeDest === "terminal" || resumeDest === "transfer") {
+                      onSelectConnectedTarget(entry.host, primaryTarget, resumeDest);
+                    } else {
+                      onEnterVmControl(entry.host.host_id, primaryTarget);
+                    }
+                  };
                   return (
                     <SwipeableDeviceRow
                       key={`${keyPrefix}${entry.host.host_id}`}
@@ -1845,23 +1860,13 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                       onDelete={() => {
                         onDisconnectHost(entry.host.host_id);
                       }}
-                      onTap={() => {
-                        if (primaryTarget) onEnterVmControl(entry.host.host_id, primaryTarget);
-                      }}
+                      onTap={resumeConnectedDesktopCard}
                     >
                     <div className="kr-phone-card kr-mobile-direct-card">
                       <div
                         className="kr-phone-thumb kr-hide-mobile"
                         style={{ overflow: "hidden", cursor: primaryTarget ? "pointer" : "default" }}
-                        onClick={() => {
-                          if (primaryTarget) {
-                            if (isTerminalOnly) {
-                              onSelectConnectedTarget(entry.host, primaryTarget, "terminal");
-                            } else {
-                              onEnterVmControl(entry.host.host_id, primaryTarget);
-                            }
-                          }
-                        }}
+                        onClick={resumeConnectedDesktopCard}
                       >
                         {thumb ? (
                           <img
@@ -1915,17 +1920,38 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           </div>
                         </div>
                         <div className="kr-show-mobile" style={{ fontSize: 11.5, color: "var(--text-secondary)", alignItems: "center", justifyContent: "space-between" }}>
-                          <span>{t("hosts.bgKeepaliveHint")}</span>
-                          <span style={{ color: "var(--accent-text)", fontWeight: 600 }}>{t("hosts.tapToControl")} ›</span>
+                          <span>
+                            {isTerminalOnly
+                              ? t("hosts.bgKeepaliveTerminalHint")
+                              : isTransferOnly
+                              ? t("hosts.bgKeepaliveTransferHint")
+                              : t("hosts.bgKeepaliveHint")}
+                          </span>
+                          <span style={{ color: "var(--accent-text)", fontWeight: 600 }}>
+                            {isTerminalOnly
+                              ? t("hosts.tapToTerminal")
+                              : isTransferOnly
+                              ? t("hosts.tapToTransfer")
+                              : t("hosts.tapToControl")}{" "}
+                            ›
+                          </span>
                         </div>
                         <div className="kr-hide-mobile" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                           {targets.map((tg) => (
                             <Button variant="default" size="sm"
                               key={tg.id}
                               className="kr-btn primary"
-                              onClick={() => onEnterVmControl(entry.host.host_id, tg)}
+                              onClick={() =>
+                                isHeadlessTarget(tg)
+                                  ? onSelectConnectedTarget(entry.host, tg, "terminal")
+                                  : onEnterVmControl(entry.host.host_id, tg)
+                              }
                             >
-                              {targets.length > 1 ? tg.name : t("hosts.watchStream")}
+                              {isHeadlessTarget(tg)
+                                ? t("hosts.tapToTerminal")
+                                : targets.length > 1
+                                ? tg.name
+                                : t("hosts.watchStream")}
                             </Button>
                           ))}
                           {primaryTarget &&
@@ -2142,6 +2168,11 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           const renderPhoneCard = (entry: UnifiedHostGroup, keyPrefix = "") => {
                   if (entry.kind === "connected") {
                     const tg = entry.host.targets[0];
+                    const resumeDest = resolveConnectedHostResumeDest(
+                      entry.host.host_id,
+                      tg,
+                      hostSessionScopes
+                    );
                     const isActive = activeHostId === entry.host.host_id && activeTargetId === tg?.id;
                     const canBlackout = supportsCaptureExcludedPrivacyBlackout(tg, entry.host);
                     const phoneThumb =
@@ -2183,7 +2214,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           onDisconnectHost(entry.host.host_id);
                         }}
                         onTap={() => {
-                          if (tg) onSelectConnectedTarget(entry.host, tg, "stage");
+                          if (tg) onSelectConnectedTarget(entry.host, tg, resumeDest);
                         }}
                       >
                       <div className="kr-phone-card kr-mobile-direct-card">
@@ -2238,8 +2269,21 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             </div>
                           </div>
                           <div className="kr-show-mobile" style={{ fontSize: 11.5, color: "var(--text-secondary)", alignItems: "center", justifyContent: "space-between" }}>
-                            <span>{t("hosts.bgKeepaliveHint")}</span>
-                            <span style={{ color: "var(--accent-text)", fontWeight: 600 }}>{t("hosts.tapToControl")} ›</span>
+                            <span>
+                              {resumeDest === "terminal"
+                                ? t("hosts.bgKeepaliveTerminalHint")
+                                : resumeDest === "transfer"
+                                ? t("hosts.bgKeepaliveTransferHint")
+                                : t("hosts.bgKeepaliveHint")}
+                            </span>
+                            <span style={{ color: "var(--accent-text)", fontWeight: 600 }}>
+                              {resumeDest === "terminal"
+                                ? t("hosts.tapToTerminal")
+                                : resumeDest === "transfer"
+                                ? t("hosts.tapToTransfer")
+                                : t("hosts.tapToControl")}{" "}
+                              ›
+                            </span>
                           </div>
                           <div className="kr-hide-mobile" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                             {tg && (
@@ -3353,14 +3397,20 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           {t("bento.wolInlineHostOnline")}
                         </div>
                       ) : null}
-                      {canControl && (
+                      {canControl && (() => {
+                        const isHeadlessSheetTarget =
+                          (d.kind === "connected" && isHeadlessTarget(d.target)) ||
+                          (d.kind === "cloud" && (liveNode ?? d.node).node_kind === "linux_server");
+                        return (
                         <Button variant="default" size="default"
                           type="button"
                           onClick={() => {
                             setMobileDetail(null);
                             setSheetDeleteConfirm(false);
                             if (d.kind === "connected") {
-                              if (d.isDesktop) {
+                              if (isHeadlessTarget(d.target)) {
+                                onSelectConnectedTarget(d.host, d.target, "terminal", false);
+                              } else if (d.isDesktop) {
                                 onEnterVmControl(d.host.host_id, d.target, false);
                               } else {
                                 onSelectConnectedTarget(d.host, d.target, "stage", false);
@@ -3375,9 +3425,14 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             }
                           }}
                         >
-                          {isDesktop ? t("proHome.enterDesktopBtn") : t("proHome.enterPhoneBtn")}
+                          {isHeadlessSheetTarget
+                            ? t("hosts.tapToTerminal")
+                            : isDesktop
+                            ? t("proHome.enterDesktopBtn")
+                            : t("proHome.enterPhoneBtn")}
                         </Button>
-                      )}
+                        );
+                      })()}
                       {(d.kind === "discovered" || d.kind === "bookmark") && (
                         <Button
                           variant="outline"

@@ -100,8 +100,10 @@ import {
 } from "../utils/deviceMetadata";
 import type { SettingsMenuSection } from "./SettingsCenterView";
 import {
+  isHeadlessTarget,
   isTerminalOnlyConnected,
   isTransferOnlyConnected,
+  resolveConnectedHostResumeDest,
   shouldShowDesktopThumbnail,
   type HostSessionScopeMap,
 } from "../utils/hostSessionScope";
@@ -1217,7 +1219,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const handlePrimaryEnter = (
     item: SidebarItem,
     viewOnly = false,
-    preferredTarget?: RemoteTargetSummary
+    preferredTarget?: RemoteTargetSummary,
+    resumeActiveChannel = false
   ) => {
     if (item.kind === "connected") {
       const chosenTarget = preferredTarget ?? item.target;
@@ -1232,9 +1235,24 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         onControlTarget(item.host.host_id, chosenTarget.id, "start");
         return;
       }
-      if (chosenTarget.capabilities.node_kind === "linux_server") {
+      if (isHeadlessTarget(chosenTarget)) {
         onOpenTerminalForTarget(item.host.host_id, chosenTarget.id);
         return;
+      }
+      if (resumeActiveChannel && !viewOnly) {
+        const resumeDest = resolveConnectedHostResumeDest(
+          item.host.host_id,
+          chosenTarget,
+          hostSessionScopes
+        );
+        if (resumeDest === "terminal") {
+          onOpenTerminalForTarget(item.host.host_id, chosenTarget.id);
+          return;
+        }
+        if (resumeDest === "transfer") {
+          onOpenTransferForTarget(item.host.host_id, chosenTarget.id);
+          return;
+        }
       }
       onEnterVmControl(item.host.host_id, chosenTarget, viewOnly);
       return;
@@ -1535,7 +1553,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             draft: item.remark ?? "",
           });
         }}
-        onDoubleClick={() => handlePrimaryEnter(item, false)}
+        onDoubleClick={() => handlePrimaryEnter(item, false, undefined, true)}
       >
         <DeviceBadge marker={markerForDevice(item)} size={badgeSize} />
         <div className="kr-pro-dev-cell-meta">
@@ -1717,7 +1735,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       onClick={() => selectWorkbenchItemFromRail(item)}
                       onDoubleClick={() => {
                         if (item.kind !== "bookmark") {
-                          handlePrimaryEnter(item, false);
+                          handlePrimaryEnter(item, false, undefined, true);
                         }
                       }}
                       onContextMenu={(e) => {
@@ -1866,7 +1884,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                           onDoubleClick={() => {
                             if (item.kind !== "bookmark") {
                               setRailFlyoutOpen(false);
-                              handlePrimaryEnter(item, false);
+                              handlePrimaryEnter(item, false, undefined, true);
                             }
                           }}
                         >
@@ -2131,7 +2149,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                               draft: item.remark ?? "",
                             });
                           }}
-                          onDoubleClick={() => handlePrimaryEnter(item, false)}
+                          onDoubleClick={() => handlePrimaryEnter(item, false, undefined, true)}
                         >
                           <DeviceBadge marker="vm" size={32} />
                           <div className="kr-pro-dev-cell-meta">
